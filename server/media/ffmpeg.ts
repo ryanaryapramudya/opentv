@@ -1162,10 +1162,17 @@ export async function generateAmbienceAudio(
   const ampScale = Number.isFinite(options.amplitude)
     ? Math.max(0.01, Math.min(1, options.amplitude!))
     : preset === 'room-tone'
-      ? 0.04
+      ? 0.14
       : preset === 'city-distant'
-        ? 0.2
-        : 0.16;
+        ? 0.42
+        : 0.45;
+  const gainBoost = Number.isFinite(options.amplitude)
+    ? 1.0
+    : preset === 'room-tone'
+      ? 1.2
+      : preset === 'city-distant'
+        ? 0.9
+        : 1.05;
 
   let sourceExpr = `anoisesrc=color=pink:amplitude=${ampScale.toFixed(3)}:r=44100:d=${durationSec.toFixed(3)}`;
   let afChain = `highpass=f=120,lowpass=f=900,tremolo=f=0.22:d=0.45`;
@@ -1177,7 +1184,7 @@ export async function generateAmbienceAudio(
     afChain = `highpass=f=80,lowpass=f=1800`;
   }
   const fade = Math.min(0.5, durationSec / 6);
-  const fullAf = `${afChain},afade=t=in:st=0:d=${fade.toFixed(3)},afade=t=out:st=${Math.max(0, durationSec - fade).toFixed(3)}:d=${fade.toFixed(3)}`;
+  const fullAf = `${afChain},volume=${gainBoost.toFixed(2)},alimiter=limit=0.5,afade=t=in:st=0:d=${fade.toFixed(3)},afade=t=out:st=${Math.max(0, durationSec - fade).toFixed(3)}:d=${fade.toFixed(3)}`;
 
   const absOut = path.resolve(outputPath);
   await mkdir(path.dirname(absOut), { recursive: true });

@@ -407,6 +407,22 @@ export async function validateCanvasWorkflow(
     }
   }
 
+  if (scopedNodes.some((n) => n.type === 'editor')) {
+    const outgoingSources = new Set(canvas.edges.map((e) => e.source));
+    for (const node of scopedNodes) {
+      if (node.type !== 'audio') continue;
+      const hasMedia = (node.data.outputAssets?.length ?? 0) > 0;
+      if (!hasMedia || outgoingSources.has(node.id)) continue;
+      warnings.push({
+        severity: 'warning',
+        code: 'orphan_audio_node',
+        nodeId: node.id,
+        nodeType: node.type,
+        message: `Audio node "${node.data.label?.trim() || node.id}" has generated media but is not connected to any downstream/editor node.`,
+      });
+    }
+  }
+
   return {
     valid: issues.length === 0,
     projectId: canvas.projectId,

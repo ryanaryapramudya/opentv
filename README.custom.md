@@ -51,7 +51,9 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 
 - **Fix akurasi audio/QA/DP (dari render produksi 70,3 detik `V2 Final Stitch`):**
   - `server/media/ffmpeg.ts` & `server/media/timeline-inputs.ts`: meneruskan `trimEndSec` dan memprioritaskan `trimEndSec - trimStartSec` (atau `durationSec * speed` bila `trimEndSec` kosong) pada `atrim` sebelum `atempo`, sehingga ekor kalimat VO yang dipercepat (`speed > 1.0`) tidak pernah terpotong.
-  - `server/media/editor-qa.ts`: `voOverlaps` menghitung durasi tayang efektif `(trimEndSec - trimStartSec) / speed` agar bebas false-positive overlap.
+  - `server/media/editor-qa.ts`: `voOverlaps` menghitung durasi tayang efektif `(trimEndSec - trimStartSec) / speed` agar bebas false-positive overlap; ditambah `gapNoiseFloorDb` (deteksi ambience/BGM hampir mati `< -42 dB`), `voLevelFlags` (deteksi VO timpang `> 5 dB` dari median + saran `recommendedVolume`), `tempoFlags` (`speed > 1.30x` atau `> 3.6 wps`), proxy audio ringan mono `48k .m4a` (`extractAudioPreview`), dan opsional `verifyTranscript`.
+  - `server/media/ffmpeg.ts` (`generateAmbienceAudio`): default loudness dinaikkan + `alimiter` sehingga saat dipasang `volume: 0.25–0.35` tidak tenggelam di `-56 dB`.
+  - `server/mcp/tools.ts` (`autoBalanceVo` & `unconnectedAudioNodes`) + `server/mcp/canvas-validate.ts` (`orphan_audio_node` warning): keseimbangan level VO otomatis ke target `-18 dB` dan deteksi node audio yatim yang belum tersambung ke editor.
   - `server/media/editor-ai.ts`: `tokenSimilarity` menggabungkan F1 + Jaccard dengan penalti mismatch kata/digit angka (mencegah frasa mirip seperti *"delapan menit"* tertukar dengan *"enam puluh delapan menit"*).
 
 ### 6. Automasi Penuh & UI Parity (`#1–#9`)

@@ -3069,6 +3069,26 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         );
       }
       const assets = await deps.projectStore.listAssets(projectId);
+      const connectedAudioIds = new Set(
+        canvas.edges
+          .filter((e) => e.target === editorNode.id)
+          .map((e) => e.source),
+      );
+      const tlClips = editorNode.data.editorTimeline?.clips ?? [];
+      const referencedSourceIds = new Set(tlClips.map((c) => c.sourceNodeId).filter(Boolean));
+      const referencedPaths = new Set(tlClips.map((c) => c.assetPath));
+      const unconnectedAudioNodes = canvas.nodes
+        .filter((n) => n.type === 'audio' && (n.data.outputAssets?.length ?? 0) > 0)
+        .filter((n) => {
+          if (connectedAudioIds.has(n.id) || referencedSourceIds.has(n.id)) return false;
+          const rel = n.data.outputAssets?.[0]?.relativePath;
+          return !rel || !referencedPaths.has(rel);
+        })
+        .map((n) => ({
+          nodeId: n.id,
+          label: n.data.label || n.id,
+          relativePath: n.data.outputAssets?.[0]?.relativePath,
+        }));
       return {
         projectId,
         canvasId: canvas.id,
@@ -3076,6 +3096,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         nodeId: editorNode.id,
         label: editorNode.data.label,
         timeline: editorNode.data.editorTimeline ?? null,
+        unconnectedAudioNodes,
         availableAssets: assets.map((a) => ({
           relativePath: a.relativePath,
           kind: a.kind,
@@ -3242,6 +3263,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       jumpCutPaddingSec: z.number().min(0).max(0.5).optional(),
       maxJumpCutRemoveRatio: z.number().min(0.1).max(0.95).optional(),
       autoAlignAudio: z.boolean().optional(),
+      autoBalanceVo: z.boolean().optional(),
+      targetVoDb: z.number().min(-30).max(-8).optional(),
       fitToWindows: z
         .array(
           z.object({
@@ -3288,6 +3311,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         jumpCut: [] as Array<{ clipId: string; label: string; originalDurSec: number; partsCreated: number; removedSec: number }>,
         skipped: [] as Array<{ clipId: string; label: string; reason: string }>,
         aligned: [] as Array<{ clipId: string; label: string; fromStartSec: number; toStartSec: number }>,
+        balanced: [] as Array<{ clipId: string; label: string; measuredMeanDb: number; fromVolume: number; toVolume: number }>,
         fitted: [] as Array<{ clipId: string; label: string; targetStartSec: number; targetEndSec: number; sourceDurSec: number; appliedSpeed: number; resultingDurSec: number; overflowSec: number; warning?: string }>,
         warnings: [] as string[],
       };
@@ -3599,6 +3623,67 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         nextClips = fittedClips;
       }
 
+      if (args.autoBalanceVo) {
+        const targetDb = Number.isFinite(args.targetVoDb) ? args.targetVoDb! : -18;
+        const { ffmpeg } = await import('../media/ffmpeg.ts').then((m) => m.resolveMediaBinaries());
+        if (ffmpeg) {
+          const balancedClips: EditorTimelineClip[] = [];
+          const { runCommand } = await import('../child-processes.ts');
+          for (const clip of nextClips) {
+            if (clip.track !== 'audio-vo' || clip.muted) {
+              balancedClips.push(clip);
+              continue;
+            }
+            const absPath = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
+            const tStart = clip.trimStartSec ?? 0;
+            const tDur =
+              clip.trimEndSec !== undefined && clip.trimEndSec > tStart
+                ? clip.trimEndSec - tStart
+                : clip.durationSec * (clip.speed ?? 1);
+            try {
+              const res = await runCommand(
+                ffmpeg,
+                [
+                  '-hide_banner',
+                  '-nostats',
+                  '-ss', Math.max(0, tStart).toFixed(3),
+                  '-t', Math.max(0.2, tDur).toFixed(3),
+                  '-i', absPath,
+                  '-vn',
+                  '-af', 'volumedetect',
+                  '-f', 'null',
+                  '-',
+                ],
+                { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, signal: deps.signal },
+              );
+              const m = (res.stderr ?? '').match(/mean_volume:\s*(-?[0-9.]+)\s*dB/);
+              if (m) {
+                const meanDb = Number(m[1]);
+                if (Number.isFinite(meanDb) && meanDb > -50 && Math.abs(targetDb - meanDb) >= 1.5) {
+                  const fromVol = clip.volume ?? 1;
+                  const toVol = Number(Math.max(0.3, Math.min(2.5, Math.pow(10, (targetDb - meanDb) / 20))).toFixed(2));
+                  if (Math.abs(toVol - fromVol) >= 0.05) {
+                    changes.balanced.push({
+                      clipId: clip.id,
+                      label: clip.label,
+                      measuredMeanDb: Number(meanDb.toFixed(1)),
+                      fromVolume: fromVol,
+                      toVolume: toVol,
+                    });
+                    balancedClips.push({ ...clip, volume: toVol });
+                    continue;
+                  }
+                }
+              }
+            } catch {
+              // fail-open: leave clip volume untouched if probe fails
+            }
+            balancedClips.push(clip);
+          }
+          nextClips = balancedClips;
+        }
+      }
+
       if (args.autoAlignAudio) {
         const videoClips = nextClips.filter((c) => c.track === 'video').sort((a, b) => a.startSec - b.startSec);
         const audioClips = nextClips.filter((c) => c.track !== 'video');
@@ -3895,13 +3980,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
     name: 'opentv_editor_qa_check',
     title: 'QA Check Rendered Video',
     description:
-      'Run automated post-render QA on an MP4: blackdetect, freezedetect, ebur128 loudness & true-peak clipping check, duration mismatch check, optional timeline VO overlap detection, and optional 4x3 contact sheet PNG.',
+      'Run automated post-render QA on an MP4: blackdetect, freezedetect, ebur128 loudness & true-peak, gap ambience floor dB, per-VO RMS balance flags, tempo/speed flags, duration mismatch, VO overlap detection, optional compact mono audio proxy, optional Whisper transcript check, and optional 4x3 contact sheet PNG.',
     inputShape: {
       projectId: z.string().min(1),
       videoAssetPath: z.string().min(1),
       canvasId: z.string().optional(),
       nodeId: z.string().optional(),
       generateContactSheet: z.boolean().optional(),
+      extractAudioPreview: z.boolean().optional(),
+      verifyTranscript: z.boolean().optional(),
+      language: z.string().min(2).max(10).optional(),
       blackMinSec: z.number().min(0.05).max(5).optional(),
       freezeMinSec: z.number().min(0.2).max(10).optional(),
     },
@@ -3930,9 +4018,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         contactSheetRel = `assets/images/qa-contact-${randomUUID().slice(0, 6)}.png`;
         contactSheetAbs = path.join(project.rootDir, contactSheetRel);
       }
+      const audioPreviewAbs =
+        args.extractAudioPreview || args.verifyTranscript
+          ? path.join(project.rootDir, '.opentv', 'qa', `qa-audio-${randomUUID().slice(0, 6)}.m4a`)
+          : undefined;
       const qa = await runEditorQaCheck(absVideo, {
         timeline,
         contactSheetOutputPath: contactSheetAbs,
+        audioPreviewOutputPath: audioPreviewAbs,
+        verifyTranscript: args.verifyTranscript,
+        language: args.language,
         blackMinSec: args.blackMinSec,
         freezeMinSec: args.freezeMinSec,
         signal: deps.signal,
@@ -4243,6 +4338,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       autoJumpCut: z.boolean().optional(),
       maxJumpCutRemoveRatio: z.number().min(0.1).max(0.95).optional(),
       autoAlignAudio: z.boolean().optional(),
+      autoBalanceVo: z.boolean().optional(),
+      targetVoDb: z.number().min(-30).max(-8).optional(),
       fitToWindows: z
         .array(
           z.object({
@@ -4278,6 +4375,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           maxJumpCutRemoveRatio: args.maxJumpCutRemoveRatio,
           fitToWindows: args.fitToWindows,
           autoAlignAudio: args.autoAlignAudio !== false,
+          autoBalanceVo: args.autoBalanceVo === true,
+          targetVoDb: args.targetVoDb,
           dryRun: args.dryRun === true,
         },
         deps,
