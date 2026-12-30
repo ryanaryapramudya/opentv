@@ -13,7 +13,7 @@ import type {
 } from '../../shared/types.ts';
 import type { ShotCaption, SubtitleStyleKind, SubtitleWordTiming } from '../../shared/editor-subtitle.ts';
 import { editorAss } from './editor-captions.ts';
-import { probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
+import { intermediateVideoEncoderArgs, probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
 import { hasCompleteStillImage, writePortrait, type StillImageDemuxer } from './image-integrity.ts';
 import { runCommand as execFileAsync } from '../child-processes.ts';
 import { existsSync } from 'node:fs';
@@ -918,24 +918,68 @@ function appendAudioPolishFilters(
   }
 }
 
+function medianOf(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
 async function measureClipColorStats(
   ffmpegBin: string,
   absPath: string,
+  trimStartSec?: number,
+  trimEndSec?: number,
   signal?: AbortSignal,
-): Promise<{ yavg: number; satavg: number } | null> {
+): Promise<{ yavg: number; satavg: number; uavg: number; vavg: number } | null> {
   try {
-    const { stderr, stdout } = await execFileAsync(
-      ffmpegBin,
-      ['-hide_banner', '-nostats', '-i', absPath, '-frames:v', '12', '-vf', 'signalstats,metadata=print:file=-', '-f', 'null', '-'],
-      { timeout: 20_000, signal, maxBuffer: 8 * 1024 * 1024 },
-    );
-    const text = stdout + '\n' + stderr;
-    const ys = [...text.matchAll(/lavfi\.signalstats\.YAVG=([0-9.]+)/g)].map((m) => Number(m[1]));
-    const sats = [...text.matchAll(/lavfi\.signalstats\.SATAVG=([0-9.]+)/g)].map((m) => Number(m[1]));
+    const ext = path.extname(absPath).toLowerCase();
+    const isImg = IMAGE_EXTENSIONS.has(ext);
+    const sampleTimes: number[] = [];
+    if (isImg) {
+      sampleTimes.push(0);
+    } else {
+      const probe = await probeMedia(absPath, signal);
+      const tStart = Math.max(0, trimStartSec ?? 0);
+      const tEnd = trimEndSec !== undefined && trimEndSec > tStart
+        ? Math.min(probe.durationSec || trimEndSec, trimEndSec)
+        : Math.max(tStart + 0.1, probe.durationSec || 1);
+      const span = Math.max(0.1, tEnd - tStart);
+      for (const frac of [0.2, 0.5, 0.8]) {
+        sampleTimes.push(Number((tStart + span * frac).toFixed(3)));
+      }
+    }
+    const ys: number[] = [];
+    const sats: number[] = [];
+    const us: number[] = [];
+    const vs: number[] = [];
+    for (const ts of sampleTimes) {
+      const args = [
+        '-hide_banner',
+        '-nostats',
+        ...(ts > 0 ? ['-ss', String(ts)] : []),
+        '-i', absPath,
+        '-frames:v', '4',
+        '-vf', 'signalstats,metadata=print:file=-',
+        '-f', 'null', '-',
+      ];
+      const { stderr, stdout } = await execFileAsync(ffmpegBin, args, {
+        timeout: 15_000,
+        signal,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const text = stdout + '\n' + stderr;
+      for (const m of text.matchAll(/lavfi\.signalstats\.YAVG=([0-9.]+)/g)) ys.push(Number(m[1]));
+      for (const m of text.matchAll(/lavfi\.signalstats\.SATAVG=([0-9.]+)/g)) sats.push(Number(m[1]));
+      for (const m of text.matchAll(/lavfi\.signalstats\.UAVG=([0-9.]+)/g)) us.push(Number(m[1]));
+      for (const m of text.matchAll(/lavfi\.signalstats\.VAVG=([0-9.]+)/g)) vs.push(Number(m[1]));
+    }
     if (ys.length === 0) return null;
-    const yavg = ys.reduce((a, b) => a + b, 0) / ys.length;
-    const satavg = sats.length > 0 ? sats.reduce((a, b) => a + b, 0) / sats.length : 0;
-    return { yavg, satavg };
+    return {
+      yavg: medianOf(ys),
+      satavg: sats.length > 0 ? medianOf(sats) : 0,
+      uavg: us.length > 0 ? medianOf(us) : 128,
+      vavg: vs.length > 0 ? medianOf(vs) : 128,
+    };
   } catch {
     signal?.throwIfAborted();
     return null;
@@ -1092,6 +1136,8 @@ function buildClipVideoFilter(
     .filter((k) => Number.isFinite(k.atSec) && Number.isFinite(k.zoom))
     .sort((a, b) => a.atSec - b.atSec);
   if (validKeyframes.length >= 2) {
+    const ssW = ensureEvenDimension(width * 2);
+    const ssH = ensureEvenDimension(height * 2);
     const zPts = validKeyframes.map((k) => ({
       x: Math.max(1, k.atSec * fps + 1),
       y: Math.max(1, Math.min(3, k.zoom)),
@@ -1107,16 +1153,19 @@ function buildClipVideoFilter(
       y: Math.max(0, Math.min(1, k.cropY ?? cropY)),
       easing: k.easing ?? clip.zoomEasing,
     }));
+    // 2x supersample prevents integer pixel micro-jitter on slow zooms.
     parts.push(
-      `zoompan=z='${buildPiecewiseKeyframeExpr(zPts)}':x='(iw-iw/zoom)*(${buildPiecewiseKeyframeExpr(xPts)})':y='(ih-ih/zoom)*(${buildPiecewiseKeyframeExpr(yPts)})':d=1:s=${width}x${height}:fps=${fps}`,
+      `scale=${ssW}:${ssH},zoompan=z='${buildPiecewiseKeyframeExpr(zPts)}':x='(iw-iw/zoom)*(${buildPiecewiseKeyframeExpr(xPts)})':y='(ih-ih/zoom)*(${buildPiecewiseKeyframeExpr(yPts)})':d=1:s=${ssW}x${ssH}:fps=${fps},scale=${width}:${height}`,
     );
   } else if (Math.abs(zoomEnd - zoom) > 0.001) {
+    const ssW = ensureEvenDimension(width * 2);
+    const ssH = ensureEvenDimension(height * 2);
     const totalFrames = Math.max(2, frames ?? Math.round((clipDurationSec ?? 3) * fps));
     const delta = zoomEnd - zoom;
     const u = `min(1,max(0,on-1)/${totalFrames - 1})`;
     const eased = buildEasedExpr(u, clip.zoomEasing);
     parts.push(
-      `zoompan=z='${zoom.toFixed(4)}+(${delta.toFixed(4)})*(${eased})':x='(iw-iw/zoom)*${cropX.toFixed(4)}':y='(ih-ih/zoom)*${cropY.toFixed(4)}':d=1:s=${width}x${height}:fps=${fps}`,
+      `scale=${ssW}:${ssH},zoompan=z='${zoom.toFixed(4)}+(${delta.toFixed(4)})*(${eased})':x='(iw-iw/zoom)*${cropX.toFixed(4)}':y='(ih-ih/zoom)*${cropY.toFixed(4)}':d=1:s=${ssW}x${ssH}:fps=${fps},scale=${width}:${height}`,
     );
   } else if (zoom > 1.001) {
     const zw = Math.max(width, Math.round((width * zoom) / 2) * 2);
@@ -1185,6 +1234,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
     return fade > 0 ? `afade=t=out:st=${(seconds - fade).toFixed(6)}:d=${fade.toFixed(6)}` : '';
   };
   const videoArgs = await videoEncoderArgs(ffmpeg, width, height, fps);
+  const intermediateArgs = await intermediateVideoEncoderArgs(ffmpeg, width, height, fps);
 
   await mkdir(path.dirname(options.outputPath), { recursive: true });
   // Stage on the destination filesystem so publishing never copies a partial movie.
@@ -1199,8 +1249,15 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
     let trimSeconds = 0;
     const colorMatchRef =
       options.autoColorMatch && options.clips.length > 1
-        ? await measureClipColorStats(ffmpeg, path.resolve(options.clips[0]!.path), options.signal)
+        ? await measureClipColorStats(
+            ffmpeg,
+            path.resolve(options.clips[0]!.path),
+            options.clips[0]!.trimStartSec,
+            options.clips[0]!.trimEndSec,
+            options.signal,
+          )
         : null;
+    const colorBalanceByIndex = new Map<number, string>();
 
     for (let i = 0; i < options.clips.length; i++) {
       options.signal?.throwIfAborted();
@@ -1208,13 +1265,24 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       let clip = options.clips[i];
       const absClipPath = path.resolve(clip.path);
       if (colorMatchRef && i > 0 && clip.brightness === undefined && clip.saturation === undefined) {
-        const stats = await measureClipColorStats(ffmpeg, absClipPath, options.signal);
+        const stats = await measureClipColorStats(
+          ffmpeg,
+          absClipPath,
+          clip.trimStartSec,
+          clip.trimEndSec,
+          options.signal,
+        );
         if (stats) {
           const bDelta = Math.max(-0.18, Math.min(0.18, (colorMatchRef.yavg - stats.yavg) / 255));
           const sRatio =
             stats.satavg > 2 && colorMatchRef.satavg > 2
               ? Math.max(0.75, Math.min(1.35, colorMatchRef.satavg / stats.satavg))
               : 1;
+          const rs = Math.max(-0.08, Math.min(0.08, ((colorMatchRef.vavg - stats.vavg) / 128) * 0.5));
+          const bs = Math.max(-0.08, Math.min(0.08, ((colorMatchRef.uavg - stats.uavg) / 128) * 0.5));
+          if (Math.abs(rs) > 0.008 || Math.abs(bs) > 0.008) {
+            colorBalanceByIndex.set(i, `colorbalance=rm=${rs.toFixed(3)}:bm=${bs.toFixed(3)}`);
+          }
           clip = {
             ...clip,
             brightness: Number(bDelta.toFixed(3)),
@@ -1324,7 +1392,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
             rFilters.push(`${vLabels.join('')}concat=n=${speedSegs.length}:v=1:a=0[rvout]`);
             rArgs.push('-filter_complex', rFilters.join(';'), '-map', '[rvout]');
           }
-          rArgs.push(...videoArgs, '-pix_fmt', 'yuv420p');
+          rArgs.push(...intermediateArgs, '-pix_fmt', 'yuv420p');
           if (keepSegAudio) {
             rArgs.push('-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2');
           } else {
@@ -1373,7 +1441,9 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       const effectiveClipDur = Number.isFinite(seconds) && seconds > 0
         ? seconds
         : Math.max(0.2, (effectiveSourceProbe.durationSec || 5) / effectiveClipSpeed);
-      const vf = buildClipVideoFilter(clip, width, height, fps, effectiveClipSpeed, frames, effectiveClipDur, lutPath);
+      const wbFilter = colorBalanceByIndex.get(i);
+      const vfRaw = buildClipVideoFilter(clip, width, height, fps, effectiveClipSpeed, frames, effectiveClipDur, lutPath);
+      const vf = wbFilter ? vfRaw.replace(',format=yuv420p', `,${wbFilter},format=yuv420p`) : vfRaw;
       if (!useOriginalAudio) {
         const silentDur = frames ? effectiveTotalSec : Math.max(0.5, (requested ?? (effectiveSourceProbe.durationSec || 5) / effectiveClipSpeed) + freezeEndSec);
         args.push('-f', 'lavfi', '-t', String(silentDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
@@ -1431,7 +1501,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         if (!frames && freezeEndSec <= 0.01) args.push('-shortest');
       }
 
-      args.push(...videoArgs, '-pix_fmt', 'yuv420p',
+      args.push(...intermediateArgs, '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2', segPath);
 
       await encode(args);
@@ -1970,6 +2040,53 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
   }
 }
 
+export async function computeEffectiveClipDuration(
+  clip: StitchClipInput,
+  signal?: AbortSignal,
+): Promise<number> {
+  const clipSpeed =
+    clip.speed !== undefined && Number.isFinite(clip.speed)
+      ? Math.max(0.5, Math.min(2.0, clip.speed))
+      : 1;
+  const freezeEndSec =
+    clip.freezeEndSec !== undefined && Number.isFinite(clip.freezeEndSec)
+      ? Math.max(0, Math.min(10, clip.freezeEndSec))
+      : 0;
+  let sourceSpan: number | undefined;
+  if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
+    sourceSpan = Math.max(0.2, clip.trimEndSec - clip.trimStartSec);
+  } else if (clip.speedSegments && clip.speedSegments.length > 0) {
+    try {
+      const probe = await probeMedia(clip.path, signal);
+      sourceSpan = Math.max(0.2, (probe.videoDurationSec ?? probe.durationSec ?? 5) - Math.max(0, clip.trimStartSec ?? 0));
+    } catch {
+      sourceSpan = clip.durationSec && clip.durationSec > 0 ? clip.durationSec * clipSpeed : 5;
+    }
+  }
+  if (clip.speedSegments && clip.speedSegments.length > 0 && sourceSpan !== undefined) {
+    const segs = normalizeSpeedSegments(sourceSpan, clip.speedSegments, clipSpeed);
+    const rampedDur = segs.reduce((sum, s) => sum + (s.end - s.start) / s.speed, 0);
+    return Math.max(0.2, rampedDur) + freezeEndSec;
+  }
+  if (sourceSpan !== undefined) {
+    return sourceSpan / clipSpeed + freezeEndSec;
+  }
+  if (clip.durationSec && clip.durationSec > 0) {
+    return clip.durationSec + freezeEndSec;
+  }
+  const ext = path.extname(clip.path).toLowerCase();
+  if (IMAGE_EXTENSIONS.has(ext)) {
+    return 3 + freezeEndSec;
+  }
+  try {
+    const probe = await probeMedia(clip.path, signal);
+    const rawDur = probe.durationSec > 0 ? probe.durationSec : 5;
+    return Math.max(0.2, rawDur - Math.max(0, clip.trimStartSec ?? 0)) / clipSpeed + freezeEndSec;
+  } catch {
+    return 5 / clipSpeed + freezeEndSec;
+  }
+}
+
 export async function alignSequentialAudioTracks(
   clips: StitchClipInput[],
   tracks: StitchAudioInput[],
@@ -1982,34 +2099,7 @@ export async function alignSequentialAudioTracks(
   for (const clip of clips) {
     signal?.throwIfAborted();
     clipStartTimes.push(Number(cursor.toFixed(3)));
-    const clipSpeed =
-      clip.speed !== undefined && Number.isFinite(clip.speed)
-        ? Math.max(0.5, Math.min(2.0, clip.speed))
-        : 1;
-    let dur: number;
-    if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
-      dur = Math.max(0.2, clip.trimEndSec - clip.trimStartSec) / clipSpeed;
-    } else if (clip.durationSec && clip.durationSec > 0) {
-      dur = clip.durationSec;
-    } else {
-      const ext = path.extname(clip.path).toLowerCase();
-      if (IMAGE_EXTENSIONS.has(ext)) {
-        dur = 3;
-      } else {
-  try {
-          const probe = await probeMedia(clip.path, signal);
-          const rawDur = probe.durationSec > 0 ? probe.durationSec : 5;
-          dur = Math.max(0.2, rawDur - Math.max(0, clip.trimStartSec ?? 0)) / clipSpeed;
-        } catch {
-          dur = 5 / clipSpeed;
-        }
-      }
-    }
-    const freezeEndSec =
-      clip.freezeEndSec !== undefined && Number.isFinite(clip.freezeEndSec)
-        ? Math.max(0, Math.min(10, clip.freezeEndSec))
-        : 0;
-    cursor += dur + freezeEndSec;
+    cursor += await computeEffectiveClipDuration(clip, signal);
   }
 
   let voiceoverIdx = 0;
@@ -2646,6 +2736,7 @@ export const ffmpegMedia = {
   transcodeVideoBufferToMp4,
   stitchClips,
   alignSequentialAudioTracks,
+  computeEffectiveClipDuration,
   detectAudioActiveRange,
   analyzeAudioActivity,
   generateAmbienceAudio,

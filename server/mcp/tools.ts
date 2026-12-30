@@ -54,6 +54,10 @@ import { studioPreview } from './preview.ts';
 import { extractFrameTool, type ExtractFrameArgs } from '../projects/extract-frame.ts';
 import { emitEvent, eventBus } from '../events.ts';
 import {
+  readEditorTimelineSnapshots,
+  saveEditorTimelineSnapshot,
+} from '../media/editor-history.ts';
+import {
   detectLipActivity,
   transcribeWords,
 } from '../media/editor-ai.ts';
@@ -3267,8 +3271,10 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       const changes = {
         syncedNodes: [] as Array<{ clipId: string; sourceNodeId: string; fromAssetPath: string; toAssetPath: string }>,
         trimmed: [] as Array<{ clipId: string; label: string; removedHeadSec: number; removedTailSec: number; trimStartSec: number; trimEndSec: number; durationSec: number }>,
+        skipped: [] as Array<{ clipId: string; label: string; reason: string }>,
         aligned: [] as Array<{ clipId: string; label: string; fromStartSec: number; toStartSec: number }>,
         fitted: [] as Array<{ clipId: string; label: string; targetStartSec: number; targetEndSec: number; sourceDurSec: number; appliedSpeed: number; resultingDurSec: number; overflowSec: number; warning?: string }>,
+        warnings: [] as string[],
       };
 
       if (args.syncFromNodes) {
@@ -3292,12 +3298,29 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             fromAssetPath: clip.assetPath,
             toAssetPath: latestPath,
           });
+          const newSrcDur = latestAsset.durationSec && latestAsset.durationSec > 0 ? latestAsset.durationSec : undefined;
+          let nextTrimStart = clip.trimStartSec;
+          let nextTrimEnd = clip.trimEndSec;
+          let nextDur = clip.durationSec;
+          if (newSrcDur !== undefined) {
+            const sp = clip.speed !== undefined && Number.isFinite(clip.speed) ? Math.max(0.5, Math.min(2, clip.speed)) : 1;
+            if (nextTrimStart !== undefined && nextTrimStart >= newSrcDur - 0.1) {
+              changes.warnings.push(`Clip "${clip.label}" trimStartSec (${nextTrimStart}s) exceeded new take duration (${newSrcDur.toFixed(2)}s); reset to 0.`);
+              nextTrimStart = 0;
+            }
+            if (nextTrimEnd !== undefined && nextTrimEnd > newSrcDur) {
+              changes.warnings.push(`Clip "${clip.label}" trimEndSec (${nextTrimEnd}s) clamped to new take duration (${newSrcDur.toFixed(2)}s).`);
+              nextTrimEnd = Number(newSrcDur.toFixed(3));
+              nextDur = Math.max(0.2, Number(((nextTrimEnd - (nextTrimStart ?? 0)) / sp).toFixed(3)));
+            }
+          }
           return {
             ...clip,
             assetPath: latestPath,
-            ...(latestAsset.durationSec && latestAsset.durationSec > 0
-              ? { sourceDurationSec: latestAsset.durationSec }
-              : {}),
+            trimStartSec: nextTrimStart,
+            trimEndSec: nextTrimEnd,
+            durationSec: nextDur,
+            ...(newSrcDur !== undefined ? { sourceDurationSec: newSrcDur } : {}),
           };
         });
       }
@@ -3305,7 +3328,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       if (args.autoTrimSilence) {
         const updated: EditorTimelineClip[] = [];
         for (const clip of nextClips) {
-          if (clip.track !== 'video' && clip.kind === 'audio' && clip.trimStartSec === undefined && clip.trimEndSec === undefined) {
+          if (clip.track !== 'video' && clip.kind === 'audio') {
+            if (clip.trimStartSec !== undefined || clip.trimEndSec !== undefined) {
+              changes.skipped.push({
+                clipId: clip.id,
+                label: clip.label,
+                reason: 'manual_trim_present',
+              });
+              updated.push(clip);
+              continue;
+            }
             const absPath = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
             const active = await ffmpegMedia.detectAudioActiveRange(absPath, {
               noiseDb: args.silenceNoiseDb,
@@ -3409,6 +3441,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
               trimEndSec: c.trimEndSec,
               durationSec: c.durationSec,
               speed: c.speed,
+              speedSegments: c.speedSegments,
               freezeEndSec: c.freezeEndSec,
             })),
           );
@@ -3471,6 +3504,15 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         };
       }
 
+      if (targetNode.data.editorTimeline) {
+        const project = await deps.projectStore.getProject(projectId);
+        await saveEditorTimelineSnapshot(
+          project.rootDir,
+          targetNode.id,
+          targetNode.data.editorTimeline,
+          'update_timeline',
+        );
+      }
       const { canvas, meta: node } = await deps.projectStore.mutateCanvas<CanvasNode>(
         projectId,
         previewCanvas.id,
@@ -3502,6 +3544,87 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         nodeId: node.id,
         changes,
         timeline: nextTimeline,
+      };
+    },
+  },
+  {
+    name: 'opentv_editor_rollback',
+    title: 'Rollback Video Editor Timeline',
+    description:
+      'List or restore saved timeline snapshots (up to 10 recent states in .opentv/editor-history/<nodeId>.json) created before opentv_editor_update_timeline commits.',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+      snapshotIndex: z.number().int().min(0).max(9).optional(),
+      listOnly: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const project = await deps.projectStore.getProject(projectId);
+      const previewCanvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+      const targetNode = args.nodeId
+        ? previewCanvas.nodes.find((n) => n.id === String(args.nodeId))
+        : previewCanvas.nodes.find((n) => n.type === 'editor');
+      if (!targetNode || targetNode.type !== 'editor') {
+        throw new Error(`No editor node found on canvas "${previewCanvas.id}".`);
+      }
+      const snapshots = await readEditorTimelineSnapshots(project.rootDir, targetNode.id);
+      const summary = snapshots.map((s, idx) => ({
+        snapshotIndex: idx,
+        savedAt: s.savedAt,
+        reason: s.reason,
+        clipsCount: s.timeline.clips.length,
+        subtitlesCount: s.timeline.subtitles.length,
+      }));
+      if (args.listOnly || snapshots.length === 0) {
+        return { nodeId: targetNode.id, canvasId: previewCanvas.id, snapshots: summary };
+      }
+      const pickIdx = args.snapshotIndex ?? 0;
+      const chosen = snapshots[pickIdx];
+      if (!chosen) {
+        throw new Error(`Snapshot index ${pickIdx} not found (available: ${snapshots.length}).`);
+      }
+      if (args.dryRun) {
+        return {
+          dryRun: true,
+          nodeId: targetNode.id,
+          canvasId: previewCanvas.id,
+          restoring: summary[pickIdx],
+          timeline: chosen.timeline,
+        };
+      }
+      const { canvas, meta: node } = await deps.projectStore.mutateCanvas<CanvasNode>(
+        projectId,
+        previewCanvas.id,
+        async (current) => {
+          const idx = current.nodes.findIndex((n) => n.id === targetNode.id);
+          if (idx < 0) throw new Error(`Editor node not found: ${targetNode.id}`);
+          const existing = current.nodes[idx]!;
+          const updatedNode: CanvasNode = {
+            ...existing,
+            data: {
+              ...existing.data,
+              editorTimeline: chosen.timeline,
+              aspectRatio: chosen.timeline.aspectRatio,
+              resolution: chosen.timeline.resolution,
+              fps: chosen.timeline.fps,
+            },
+          };
+          const nodes = [...current.nodes];
+          nodes[idx] = updatedNode;
+          return { patch: { nodes }, meta: updatedNode };
+        },
+      );
+      reportCanvasCommit(deps, canvas, node);
+      return {
+        dryRun: false,
+        canvasId: canvas.id,
+        canvasRevision: canvas.revision,
+        nodeId: node.id,
+        restored: summary[pickIdx],
+        timeline: chosen.timeline,
       };
     },
   },
@@ -3893,6 +4016,15 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         };
       }
 
+      if (targetNode.data.editorTimeline) {
+        const project = await deps.projectStore.getProject(projectId);
+        await saveEditorTimelineSnapshot(
+          project.rootDir,
+          targetNode.id,
+          targetNode.data.editorTimeline,
+          'apply_preset',
+        );
+      }
       const { canvas, meta: node } = await deps.projectStore.mutateCanvas<CanvasNode>(
         projectId,
         previewCanvas.id,
@@ -4584,6 +4716,7 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_stitch_video: 'export',
   opentv_editor_get_timeline: 'canvas',
   opentv_editor_update_timeline: 'canvas',
+  opentv_editor_rollback: 'canvas',
   opentv_editor_analyze_audio: 'asset',
   opentv_editor_detect_lips: 'asset',
   opentv_editor_transcribe_words: 'asset',
