@@ -3240,6 +3240,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       jumpCutThresholdDb: z.number().min(-70).max(-10).optional(),
       jumpCutMinSilenceSec: z.number().min(0.1).max(3).optional(),
       jumpCutPaddingSec: z.number().min(0).max(0.5).optional(),
+      maxJumpCutRemoveRatio: z.number().min(0.1).max(0.95).optional(),
       autoAlignAudio: z.boolean().optional(),
       fitToWindows: z
         .array(
@@ -3253,6 +3254,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         )
         .optional(),
       syncFromNodes: z.boolean().optional(),
+      forceSyncNodes: z.boolean().optional(),
       dryRun: z.boolean().optional(),
     },
     handler: async (args, deps) => {
@@ -3292,6 +3294,13 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
 
       if (args.syncFromNodes) {
         const nodeById = new Map(previewCanvas.nodes.map((n) => [n.id, n]));
+        const sourceNodeUsageCount = new Map<string, number>();
+        for (const c of nextClips) {
+          if (c.sourceNodeId) {
+            sourceNodeUsageCount.set(c.sourceNodeId, (sourceNodeUsageCount.get(c.sourceNodeId) ?? 0) + 1);
+          }
+        }
+        const forceSync = args.forceSyncNodes === true;
         nextClips = nextClips.map((clip) => {
           if (!clip.sourceNodeId) return clip;
           const srcNode = nodeById.get(clip.sourceNodeId);
@@ -3305,6 +3314,41 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           const latestAsset = activeTake?.outputAssets?.[0] ?? srcNode.data.outputAssets?.[0];
           const latestPath = latestAsset?.relativePath;
           if (!latestPath || latestPath === clip.assetPath) return clip;
+          if (!forceSync) {
+            if ((sourceNodeUsageCount.get(clip.sourceNodeId) ?? 0) > 1) {
+              changes.skipped.push({
+                clipId: clip.id,
+                label: clip.label,
+                reason: 'shared_source_node',
+              });
+              changes.warnings.push(
+                `Skipped syncing "${clip.label}" because sourceNodeId "${clip.sourceNodeId}" is shared by multiple clips (likely split stems). Pass forceSyncNodes: true to override.`,
+              );
+              return clip;
+            }
+            const knownNodePaths = new Set<string>();
+            for (const a of srcNode.data.outputAssets ?? []) {
+              if (a.relativePath) knownNodePaths.add(a.relativePath);
+            }
+            if (Array.isArray(takes)) {
+              for (const take of takes) {
+                for (const a of take?.outputAssets ?? []) {
+                  if (a.relativePath) knownNodePaths.add(a.relativePath);
+                }
+              }
+            }
+            if (knownNodePaths.size > 0 && !knownNodePaths.has(clip.assetPath)) {
+              changes.skipped.push({
+                clipId: clip.id,
+                label: clip.label,
+                reason: 'custom_asset_override',
+              });
+              changes.warnings.push(
+                `Skipped syncing "${clip.label}" because "${clip.assetPath}" is a custom asset not owned by node "${clip.sourceNodeId}". Pass forceSyncNodes: true to override.`,
+              );
+              return clip;
+            }
+          }
           changes.syncedNodes.push({
             clipId: clip.id,
             sourceNodeId: clip.sourceNodeId,
@@ -3434,8 +3478,27 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           const keptSourceDur = merged.reduce((acc, w) => acc + (w.end - w.start), 0);
           const origSourceDur = Math.max(0, baseEnd - baseStart);
           const removedSourceDur = origSourceDur - keptSourceDur;
+          const maxRemoveRatio = Number.isFinite(args.maxJumpCutRemoveRatio)
+            ? Math.max(0.1, Math.min(0.95, args.maxJumpCutRemoveRatio!))
+            : 0.7;
+          const removedRatio = origSourceDur > 0 ? removedSourceDur / origSourceDur : 0;
           if (merged.length === 0) {
             changes.skipped.push({ clipId: clip.id, label: clip.label, reason: 'no_speech_detected' });
+            nextVideoTrack.push(didAnyCut ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didAnyCut ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          if (removedRatio > maxRemoveRatio) {
+            changes.skipped.push({ clipId: clip.id, label: clip.label, reason: 'too_much_silence_likely_broll' });
+            changes.warnings.push(
+              `Skipped jump-cut on "${clip.label}": would remove ${(removedRatio * 100).toFixed(1)}% (> ${(maxRemoveRatio * 100).toFixed(0)}% threshold, likely silent B-roll/reaction shot).`,
+            );
+            nextVideoTrack.push(didAnyCut ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didAnyCut ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          if (merged.length === 1 && keptSourceDur / sp < 0.5) {
+            changes.skipped.push({ clipId: clip.id, label: clip.label, reason: 'would_leave_stub_clip' });
             nextVideoTrack.push(didAnyCut ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
             videoCursor = (didAnyCut ? videoCursor : clip.startSec) + clip.durationSec;
             continue;
@@ -4175,8 +4238,10 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       canvasId: z.string().optional(),
       nodeId: z.string().optional(),
       syncFromNodes: z.boolean().optional(),
+      forceSyncNodes: z.boolean().optional(),
       autoTrimSilence: z.boolean().optional(),
       autoJumpCut: z.boolean().optional(),
+      maxJumpCutRemoveRatio: z.number().min(0.1).max(0.95).optional(),
       autoAlignAudio: z.boolean().optional(),
       fitToWindows: z
         .array(
@@ -4207,8 +4272,10 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           canvasId: args.canvasId,
           nodeId: args.nodeId,
           syncFromNodes: args.syncFromNodes !== false,
+          forceSyncNodes: args.forceSyncNodes === true,
           autoTrimSilence: args.autoTrimSilence !== false,
           autoJumpCut: args.autoJumpCut === true,
+          maxJumpCutRemoveRatio: args.maxJumpCutRemoveRatio,
           fitToWindows: args.fitToWindows,
           autoAlignAudio: args.autoAlignAudio !== false,
           dryRun: args.dryRun === true,
