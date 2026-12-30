@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from '../projects/project-files.ts';
 import { publishStitch, sidecarMetadata, SubtitleRestoreError } from './stitch-output.ts';
 import { renderCaptions } from './appkit-captions.ts';
 import { incomingTransition, transitionDurationSec } from '../../shared/editor-transition.ts';
-import type { ShotCaption, SubtitleStyleKind } from '../../shared/editor-subtitle.ts';
+import type { ShotCaption, SubtitleStyleKind, SubtitleWordTiming } from '../../shared/editor-subtitle.ts';
 import { editorAss } from './editor-captions.ts';
 import { probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
 import { hasCompleteStillImage, writePortrait, type StillImageDemuxer } from './image-integrity.ts';
@@ -54,6 +54,10 @@ export interface StitchClipInput {
   trimEndSec?: number;
   volume?: number;
   speed?: number;
+  zoom?: number;
+  zoomEnd?: number;
+  cropX?: number;
+  cropY?: number;
   muted?: boolean;
   brightness?: number;
   contrast?: number;
@@ -72,7 +76,25 @@ export interface StitchAudioInput {
   loop?: boolean;
   trimStartSec?: number;
   durationSec?: number;
+  speed?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  autoTrimSilence?: boolean;
   muted?: boolean;
+}
+
+export interface StitchOverlayInput {
+  path: string;
+  startSec?: number;
+  durationSec?: number;
+  /** Horizontal position ratio: 0 = left, 0.5 = center, 1 = right. */
+  x?: number;
+  /** Vertical position ratio: 0 = top, 0.5 = center, 1 = bottom. */
+  y?: number;
+  /** Overlay width relative to output canvas width (0.05..1.0). */
+  scale?: number;
+  /** Opacity (0..1). */
+  opacity?: number;
 }
 
 export interface SubtitleCue {
@@ -80,6 +102,7 @@ export interface SubtitleCue {
   startSec: number;
   endSec: number;
   text: string;
+  words?: SubtitleWordTiming[];
 }
 
 export interface StitchOptions {
@@ -89,6 +112,8 @@ export interface StitchOptions {
   /** Input probes collected for automatic captions during this stitch only. */
   sourceProbes?: ReadonlyMap<string, MediaProbeResult>;
   audioTracks?: StitchAudioInput[];
+  /** Image/video graphic overlays (logo, watermark, CTA card, PiP B-roll). */
+  overlays?: StitchOverlayInput[];
   outputPath: string;
   width?: number;
   height?: number;
@@ -98,6 +123,12 @@ export interface StitchOptions {
   /** Render into the video pixels instead of attaching a selectable mov_text track. */
   burnSubtitles?: boolean;
   keepClipAudio?: boolean;
+  /** Duck BGM tracks under active voiceover using FFmpeg sidechaincompress. */
+  duckBgm?: boolean;
+  /** Apply EBU R128 loudness normalization (-14 LUFS) to the final audio mix. */
+  loudnorm?: boolean;
+  /** ISO-639 language code for muxed mov_text subtitles (e.g. 'id', 'ind', 'en', 'zh'). */
+  subtitleLanguage?: string;
   /** De-click original sound at hard cuts, without overlapping or moving clips. */
   smoothClipAudio?: boolean;
 }
@@ -410,18 +441,82 @@ function captionCues(srt: string, maxUnits: number, source?: SubtitleCue[]) {
     const end = millis(timing[2]);
     if (!Number.isSafeInteger(end) || end <= start) throw new Error('Invalid SRT subtitle time');
     // SRT sequence numbers survive duration clipping, even for out-of-order cues.
-    const style = source?.[Number(lines[0]) - 1]?.style;
-    return { start, end, text, style };
+    const meta = source?.[Number(lines[0]) - 1];
+    return { start, end, text, style: meta?.style, words: meta?.words };
+  });
+}
+
+type KaraokeSegment = {
+  start: number;
+  end: number;
+  text: string;
+  style?: SubtitleStyleKind;
+  highlightStart?: number;
+  highlightLen?: number;
+};
+
+function expandKaraokeCue(cue: ReturnType<typeof captionCues>[number]): KaraokeSegment[] {
+  if (cue.style !== 'karaoke') {
+    return [{ start: cue.start, end: cue.end, text: cue.text, style: cue.style }];
+  }
+  const matches = [...cue.text.matchAll(/\S+/g)];
+  if (matches.length === 0) {
+    return [{ start: cue.start, end: cue.end, text: cue.text, style: cue.style }];
+  }
+  const totalMs = Math.max(1, cue.end - cue.start);
+  if (cue.words && cue.words.length > 0) {
+    let cursor = 0;
+    const segments: KaraokeSegment[] = [];
+    for (const w of cue.words) {
+      const idx = cue.text.indexOf(w.text, cursor);
+      const start = Math.max(cue.start, Math.min(cue.end - 1, Math.round(w.startSec * 1000)));
+      const end = Math.max(start + 1, Math.min(cue.end, Math.round(w.endSec * 1000)));
+      if (idx >= 0) {
+        cursor = idx + w.text.length;
+        segments.push({ start, end, text: cue.text, style: cue.style, highlightStart: idx, highlightLen: w.text.length });
+      } else {
+        segments.push({ start, end, text: cue.text, style: cue.style });
+      }
+    }
+    if (segments.length > 0) return segments;
+  }
+  const totalWeight = matches.reduce((sum, m) => sum + Math.max(1, m[0].length), 0);
+  let t = cue.start;
+  return matches.map((m, i) => {
+    const isLast = i === matches.length - 1;
+    const dur = isLast
+      ? Math.max(1, cue.end - t)
+      : Math.max(1, Math.round((totalMs * Math.max(1, m[0].length)) / totalWeight));
+    const end = isLast ? cue.end : Math.min(cue.end, t + dur);
+    const seg: KaraokeSegment = {
+      start: t,
+      end: Math.max(t + 1, end),
+      text: cue.text,
+      style: cue.style,
+      highlightStart: m.index ?? 0,
+      highlightLen: m[0].length,
+    };
+    t = seg.end;
+    return seg;
   });
 }
 
 function subtitleTimeline(cues: ReturnType<typeof captionCues>) {
   // One sparse image stream, including clear frames in gaps and after the
   // last cue. Overlapping cues share a strip rather than covering each other.
-  const times = [...new Set([0, ...cues.flatMap(c => [c.start, c.end])])].sort((a, b) => a - b);
+  const expanded = cues.flatMap(expandKaraokeCue);
+  const times = [...new Set([0, ...expanded.flatMap(c => [c.start, c.end])])].sort((a, b) => a - b);
   const ids = new Map<string, number>();
   const files = times.map((time, i) => {
-    const text = JSON.stringify(cues.filter(c => c.start <= time && time < c.end).map(({ text, style }) => ({ text, style })));
+    const text = JSON.stringify(
+      expanded
+        .filter(c => c.start <= time && time < c.end)
+        .map(({ text: cueText, style, highlightStart, highlightLen }) => ({
+          text: cueText,
+          style,
+          ...(highlightStart !== undefined ? { highlightStart, highlightLen } : {}),
+        })),
+    );
     if (!ids.has(text)) ids.set(text, ids.size);
     const duration = i + 1 < times.length ? 'duration ' + (times[i + 1] - time) / 1000 + '\n' : '';
     return `file caption-${ids.get(text)}.png\noption framerate 1000\n${duration}`;
@@ -467,6 +562,131 @@ async function burnSubtitleVideo(
   await runFfmpeg(ffmpeg, [...args, '-map', '0:a?', '-c:a', 'copy', ...videoArgs, '-pix_fmt', 'yuv420p', output], 300_000, signal, dir);
 }
 
+function resolveSubtitleLanguageTag(lang?: string): string {
+  const raw = lang?.trim().toLowerCase() ?? '';
+  if (!raw) return 'und';
+  const base = raw.split(/[-_]/)[0];
+  switch (base) {
+    case 'id':
+    case 'ind':
+      return 'ind';
+    case 'en':
+    case 'eng':
+      return 'eng';
+    case 'zh':
+    case 'zho':
+    case 'chi':
+      return 'zho';
+    case 'ja':
+    case 'jpn':
+      return 'jpn';
+    case 'ko':
+    case 'kor':
+      return 'kor';
+    default:
+      return /^[a-z]{3}$/.test(base) ? base : 'und';
+  }
+}
+
+export interface AudioActiveRange {
+  startSec: number;
+  endSec: number;
+  sourceDurationSec: number;
+  trimmed: boolean;
+}
+
+export async function detectAudioActiveRange(
+  filePath: string,
+  options: {
+    noiseDb?: number;
+    minSilenceSec?: number;
+    paddingSec?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<AudioActiveRange> {
+  options.signal?.throwIfAborted();
+  const absPath = path.resolve(filePath);
+  const probe = await probeMedia(absPath, options.signal);
+  const total = Math.max(0, probe.durationSec);
+  if (total < 0.25 || !probe.hasAudio) {
+    return { startSec: 0, endSec: total, sourceDurationSec: total, trimmed: false };
+  }
+  const { ffmpeg } = await resolveMediaBinaries();
+  if (!ffmpeg) {
+    throw new Error('ffmpeg binary not found; set FFMPEG_PATH or install ffmpeg');
+  }
+  const noiseDb = Number.isFinite(options.noiseDb) ? Math.max(-70, Math.min(-10, options.noiseDb!)) : -35;
+  const minSilenceSec = Number.isFinite(options.minSilenceSec)
+    ? Math.max(0.05, Math.min(5, options.minSilenceSec!))
+    : 0.15;
+  const paddingSec = Number.isFinite(options.paddingSec)
+    ? Math.max(0, Math.min(0.5, options.paddingSec!))
+    : 0.06;
+
+  const args = [
+    '-hide_banner',
+    '-nostats',
+    '-i', absPath,
+    '-af', `silencedetect=noise=${noiseDb}dB:d=${minSilenceSec}`,
+    '-f', 'null',
+    '-',
+  ];
+  let stderr = '';
+  try {
+    const res = await execFileAsync(ffmpeg, args, {
+      timeout: 60_000,
+      signal: options.signal,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    stderr = res.stderr;
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    const err = error as Error & { stderr?: string };
+    stderr = err.stderr ?? '';
+    if (!stderr.includes('silence_')) {
+      throw new Error(`FFmpeg silencedetect failed: ${stderr.slice(-800) || err.message}`);
+    }
+  }
+
+  let leadingEnd = 0;
+  let trailingStart = total;
+  let openStart: number | null = null;
+  const re = /silence_(start|end):\s*([0-9.+-]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(stderr)) !== null) {
+    const val = Number(match[2]);
+    if (!Number.isFinite(val)) continue;
+    if (match[1] === 'start') {
+      openStart = val;
+    } else if (match[1] === 'end') {
+      if (openStart !== null && openStart <= 0.05) {
+        leadingEnd = Math.max(leadingEnd, val);
+      } else if (openStart !== null && val >= total - 0.05) {
+        trailingStart = Math.min(trailingStart, openStart);
+      }
+      openStart = null;
+    }
+  }
+  if (openStart !== null && openStart > leadingEnd) {
+    trailingStart = Math.min(trailingStart, openStart);
+  }
+
+  const startSec = leadingEnd > 0.05 ? Math.max(0, leadingEnd - paddingSec) : 0;
+  const endSec = trailingStart < total - 0.05 ? Math.min(total, trailingStart + paddingSec) : total;
+  if (endSec - startSec < 0.2) {
+    return { startSec: 0, endSec: total, sourceDurationSec: total, trimmed: false };
+  }
+  const roundedStart = Number(startSec.toFixed(3));
+  const roundedEnd = Number(endSec.toFixed(3));
+  const trimmed = roundedStart > 0.01 || roundedEnd < total - 0.01;
+  return {
+    startSec: roundedStart,
+    endSec: roundedEnd,
+    sourceDurationSec: total,
+    trimmed,
+  };
+}
+
 function resolveFilterPreset(preset?: string): string | null {
   switch (preset) {
     case 'noir':
@@ -491,6 +711,7 @@ function buildClipVideoFilter(
   fps: number,
   speed: number,
   frames?: number,
+  clipDurationSec?: number,
 ): string {
   const parts: string[] = [
     // FFmpeg 7.1 can drop the last frame when scale precedes fps.
@@ -499,6 +720,35 @@ function buildClipVideoFilter(
     ...(frames ? ['tpad=stop_mode=clone:stop=-1', `trim=end_frame=${frames}`] : []),
     `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`,
   ];
+  const zoom =
+    clip.zoom !== undefined && Number.isFinite(clip.zoom)
+      ? Math.max(1, Math.min(3, clip.zoom))
+      : 1;
+  const zoomEnd =
+    clip.zoomEnd !== undefined && Number.isFinite(clip.zoomEnd)
+      ? Math.max(1, Math.min(3, clip.zoomEnd))
+      : zoom;
+  const cropX =
+    clip.cropX !== undefined && Number.isFinite(clip.cropX)
+      ? Math.max(0, Math.min(1, clip.cropX))
+      : 0.5;
+  const cropY =
+    clip.cropY !== undefined && Number.isFinite(clip.cropY)
+      ? Math.max(0, Math.min(1, clip.cropY))
+      : 0.5;
+  if (Math.abs(zoomEnd - zoom) > 0.001) {
+    const totalFrames = Math.max(2, frames ?? Math.round((clipDurationSec ?? 3) * fps));
+    const delta = zoomEnd - zoom;
+    parts.push(
+      `zoompan=z='${zoom.toFixed(4)}+(${delta.toFixed(4)})*min(1,max(0,on-1)/${totalFrames - 1})':x='(iw-iw/zoom)*${cropX.toFixed(4)}':y='(ih-ih/zoom)*${cropY.toFixed(4)}':d=1:s=${width}x${height}:fps=${fps}`,
+    );
+  } else if (zoom > 1.001) {
+    const zw = Math.max(width, Math.round((width * zoom) / 2) * 2);
+    const zh = Math.max(height, Math.round((height * zoom) / 2) * 2);
+    const ox = Math.round((zw - width) * cropX);
+    const oy = Math.round((zh - height) * cropY);
+    parts.push(`scale=${zw}:${zh},crop=${width}:${height}:${ox}:${oy}`);
+  }
   const presetFilter = resolveFilterPreset(clip.filterPreset);
   if (presetFilter) {
     parts.push(presetFilter);
@@ -567,7 +817,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
 
       if (isImage) {
         const segDur = Math.max(0.5, clip.durationSec ?? 3);
-        const imageVf = buildClipVideoFilter(clip, width, height, fps, 1);
+        const imageVf = buildClipVideoFilter(clip, width, height, fps, 1, undefined, segDur);
         await encode([
           '-y',
           '-loop',
@@ -638,7 +888,10 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         frames = Math.max(1, Math.round(trimSeconds * fps) - startFrame);
         seconds = frames / fps;
       }
-      const vf = buildClipVideoFilter(clip, width, height, fps, speed, frames);
+      const effectiveClipDur = Number.isFinite(seconds) && seconds > 0
+        ? seconds
+        : Math.max(0.2, (probe.durationSec || 5) / speed);
+      const vf = buildClipVideoFilter(clip, width, height, fps, speed, frames, effectiveClipDur);
       if (!useOriginalAudio) {
         const silentDur = frames ? seconds : Math.max(0.5, requested ?? (probe.durationSec || 5) / speed);
         args.push('-f', 'lavfi', '-t', String(silentDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
@@ -802,50 +1055,135 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
 
     if (hasExtraAudio) {
       const mixedPath = path.join(tempDir, 'mixed.mp4');
-      const totalVideoDur = Math.max(1, stitchedProbe?.durationSec || 5);
+      const endTrimSec = stitchedProbe?.videoDurationSec ?? stitchedProbe?.durationSec ?? 5;
+      const totalVideoDur = Math.max(1, endTrimSec);
 
       const mixArgs: string[] = ['-y', '-i', stitchedVideoPath];
       const filterParts: string[] = [];
-      const audioInputsForMix: string[] = ['[0:a]'];
+      const voLabels: string[] = [];
+      const bgmLabels: string[] = [];
+      const sfxLabels: string[] = [];
 
       for (let idx = 0; idx < audioTracks.length; idx++) {
         const track = audioTracks[idx];
+        const absTrackPath = path.resolve(track.path);
         const inputIndex = idx + 1;
         if (track.loop) {
           mixArgs.push('-stream_loop', '-1');
         }
-        mixArgs.push('-i', path.resolve(track.path));
+        mixArgs.push('-i', absTrackPath);
 
         const defaultVol = track.role === 'bgm' ? 0.25 : 1.0;
         const vol = track.volume ?? defaultVol;
         const delayMs = Math.max(0, Math.round((track.startSec ?? 0) * 1000));
         const label = `[a${inputIndex}]`;
 
+        let effectiveTrimStart =
+          track.trimStartSec !== undefined && track.trimStartSec > 0 ? track.trimStartSec : undefined;
+        let effectiveTrimDur =
+          track.durationSec !== undefined && track.durationSec > 0 ? track.durationSec : undefined;
+        if (track.autoTrimSilence && effectiveTrimStart === undefined && effectiveTrimDur === undefined) {
+          const active = await detectAudioActiveRange(absTrackPath, { signal: options.signal });
+          if (active.trimmed) {
+            effectiveTrimStart = active.startSec > 0 ? active.startSec : undefined;
+            effectiveTrimDur = Math.max(0.2, active.endSec - active.startSec);
+          }
+        }
+
         const chain: string[] = [
           'aformat=sample_rates=44100:channel_layouts=stereo',
         ];
-        const hasTrimStart = track.trimStartSec !== undefined && track.trimStartSec > 0;
-        const hasTrimDur = track.durationSec !== undefined && track.durationSec > 0;
-        if (hasTrimStart || hasTrimDur) {
+        if (effectiveTrimStart !== undefined || effectiveTrimDur !== undefined) {
           const trimArgs: string[] = [];
-          if (hasTrimStart) trimArgs.push(`start=${track.trimStartSec}`);
-          if (hasTrimDur) trimArgs.push(`duration=${track.durationSec}`);
+          if (effectiveTrimStart !== undefined) trimArgs.push(`start=${effectiveTrimStart}`);
+          if (effectiveTrimDur !== undefined) trimArgs.push(`duration=${effectiveTrimDur}`);
           chain.push(`atrim=${trimArgs.join(':')},asetpts=PTS-STARTPTS`);
+        }
+        const trackSpeed =
+          track.speed !== undefined && Number.isFinite(track.speed)
+            ? Math.max(0.5, Math.min(2.0, track.speed))
+            : 1;
+        if (trackSpeed !== 1) {
+          chain.push(`atempo=${trackSpeed.toFixed(4)}`);
+        }
+        const fadeInSec =
+          track.fadeInSec !== undefined && Number.isFinite(track.fadeInSec)
+            ? Math.max(0, Math.min(10, track.fadeInSec))
+            : 0;
+        const fadeOutSec =
+          track.fadeOutSec !== undefined && Number.isFinite(track.fadeOutSec)
+            ? Math.max(0, Math.min(10, track.fadeOutSec))
+            : 0;
+        let trackOutDur: number | undefined;
+        if (track.loop) {
+          chain.push(`atrim=0:${totalVideoDur.toFixed(4)},asetpts=PTS-STARTPTS`);
+          trackOutDur = totalVideoDur;
+        } else if (effectiveTrimDur !== undefined) {
+          trackOutDur = effectiveTrimDur / trackSpeed;
+        } else if (fadeOutSec > 0) {
+          const tp = await probeMedia(absTrackPath, options.signal);
+          if (tp.durationSec > 0) {
+            trackOutDur = Math.max(0, tp.durationSec - (effectiveTrimStart ?? 0)) / trackSpeed;
+          }
+        }
+        if (fadeInSec > 0) {
+          const safeIn = trackOutDur !== undefined ? Math.min(fadeInSec, trackOutDur / 2) : fadeInSec;
+          if (safeIn > 0.005) {
+            chain.push(`afade=t=in:st=0:d=${safeIn.toFixed(4)}`);
+          }
+        }
+        if (fadeOutSec > 0 && trackOutDur !== undefined && trackOutDur > 0.05) {
+          const safeOut = Math.min(fadeOutSec, trackOutDur / 2);
+          if (safeOut > 0.005) {
+            chain.push(`afade=t=out:st=${Math.max(0, trackOutDur - safeOut).toFixed(4)}:d=${safeOut.toFixed(4)}`);
+          }
         }
         chain.push(`volume=${vol}`);
         if (delayMs > 0) {
           chain.push(`adelay=${delayMs}|${delayMs}`);
         }
-        if (track.loop) {
-          chain.push(`atrim=0:${totalVideoDur}`);
-        }
         filterParts.push(`[${inputIndex}:a]${chain.join(',')}${label}`);
-        audioInputsForMix.push(label);
+        if (track.role === 'bgm') {
+          bgmLabels.push(label);
+        } else if (track.role === 'sfx') {
+          sfxLabels.push(label);
+        } else {
+          voLabels.push(label);
+        }
+      }
+
+      const audioInputsForMix: string[] = ['[0:a]'];
+      if (options.duckBgm && bgmLabels.length > 0 && voLabels.length > 0) {
+        if (voLabels.length === 1) {
+          filterParts.push(`${voLabels[0]}asplit=2[vo_mix][vo_sc]`);
+        } else {
+          filterParts.push(
+            `${voLabels.join('')}amix=inputs=${voLabels.length}:duration=longest:dropout_transition=0:normalize=0,asplit=2[vo_mix][vo_sc]`,
+          );
+        }
+        // Pad the sidechain trigger to video length so BGM continues after the final VO ends.
+        filterParts.push(`[vo_sc]apad=whole_dur=${totalVideoDur.toFixed(4)},atrim=end=${totalVideoDur.toFixed(4)}[vo_sc_pad]`);
+        if (bgmLabels.length === 1) {
+          filterParts.push(`${bgmLabels[0]}anull[bgm_bus]`);
+        } else {
+          filterParts.push(
+            `${bgmLabels.join('')}amix=inputs=${bgmLabels.length}:duration=longest:dropout_transition=0:normalize=0[bgm_bus]`,
+          );
+        }
+        filterParts.push(
+          `[bgm_bus][vo_sc_pad]sidechaincompress=threshold=0.03:ratio=6:attack=40:release=350:makeup=1[bgm_ducked]`,
+        );
+        audioInputsForMix.push('[vo_mix]', '[bgm_ducked]', ...sfxLabels);
+      } else {
+        audioInputsForMix.push(...voLabels, ...bgmLabels, ...sfxLabels);
       }
 
       // End the sound with the picture here. An output limit such as -shortest also drops copied video frames.
+      const postMix = options.loudnorm
+        ? `,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100,atrim=end=${endTrimSec}`
+        : `,atrim=end=${endTrimSec}`;
       filterParts.push(
-        `${audioInputsForMix.join('')}amix=inputs=${audioInputsForMix.length}:duration=first:dropout_transition=2:normalize=0,atrim=end=${stitchedProbe?.videoDurationSec ?? totalVideoDur}[aout]`,
+        `${audioInputsForMix.join('')}amix=inputs=${audioInputsForMix.length}:duration=first:dropout_transition=2:normalize=0${postMix}[aout]`,
       );
 
       mixArgs.push(
@@ -872,6 +1210,94 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
 
       await encode(mixArgs);
       currentVideoPath = mixedPath;
+    } else if (options.loudnorm) {
+      const normProbe = await probeMedia(currentVideoPath, options.signal);
+      if (normProbe.hasAudio) {
+        const endTrimSec = normProbe.videoDurationSec ?? normProbe.durationSec;
+        const normPath = path.join(tempDir, 'loudnorm.mp4');
+        await encode([
+          '-y',
+          '-i', currentVideoPath,
+          '-af', `loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100,atrim=end=${endTrimSec}`,
+          '-map', '0:v:0',
+          '-map', '0:a:0',
+          '-c:v', 'copy',
+          '-c:a', 'aac',
+          '-b:a', '192k',
+          '-ar', '44100',
+          '-ac', '2',
+          '-movflags', '+faststart',
+          normPath,
+        ]);
+        currentVideoPath = normPath;
+      }
+    }
+
+    const activeOverlays = (options.overlays ?? []).filter(
+      (o) => existsSync(o.path) && (o.durationSec === undefined || o.durationSec > 0),
+    );
+    if (activeOverlays.length > 0) {
+      const ovProbe = await probeMedia(currentVideoPath, options.signal);
+      const totalDur = Math.max(0.5, ovProbe.videoDurationSec ?? ovProbe.durationSec ?? 5);
+      const ovArgs: string[] = ['-y', '-i', currentVideoPath];
+      const ovFilters: string[] = [];
+      let prevVideo = '0:v';
+
+      for (let i = 0; i < activeOverlays.length; i++) {
+        const ov = activeOverlays[i];
+        const absOv = path.resolve(ov.path);
+        const ext = path.extname(absOv).toLowerCase();
+        const isImg = IMAGE_EXTENSIONS.has(ext);
+        const startSec = Math.max(0, Math.min(totalDur, ov.startSec ?? 0));
+        const durSec = Math.max(0.1, Math.min(totalDur - startSec, ov.durationSec ?? totalDur - startSec));
+        const endSec = startSec + durSec;
+        const scaleFrac =
+          ov.scale !== undefined && Number.isFinite(ov.scale)
+            ? Math.max(0.05, Math.min(1, ov.scale))
+            : 0.25;
+        const targetW = ensureEvenDimension(Math.max(16, Math.round(width * scaleFrac)));
+        const opacity =
+          ov.opacity !== undefined && Number.isFinite(ov.opacity)
+            ? Math.max(0, Math.min(1, ov.opacity))
+            : 1;
+        const ox =
+          ov.x !== undefined && Number.isFinite(ov.x)
+            ? Math.max(0, Math.min(1, ov.x))
+            : 0.5;
+        const oy =
+          ov.y !== undefined && Number.isFinite(ov.y)
+            ? Math.max(0, Math.min(1, ov.y))
+            : 0.5;
+        const inputIdx = i + 1;
+        if (isImg) {
+          ovArgs.push('-loop', '1', '-t', durSec.toFixed(4), '-i', absOv);
+        } else {
+          ovArgs.push('-i', absOv);
+        }
+        const ovLabel = `ov${i}`;
+        const outLabel = `vov${i}`;
+        ovFilters.push(
+          `[${inputIdx}:v]scale=${targetW}:-2,format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)},setpts=PTS-STARTPTS+${startSec.toFixed(4)}/TB[${ovLabel}]`,
+        );
+        ovFilters.push(
+          `[${prevVideo}][${ovLabel}]overlay=x=(W-w)*${ox.toFixed(4)}:y=(H-h)*${oy.toFixed(4)}:enable='between(t,${startSec.toFixed(4)},${endSec.toFixed(4)})':eof_action=pass[${outLabel}]`,
+        );
+        prevVideo = outLabel;
+      }
+
+      const ovPath = path.join(tempDir, 'overlaid.mp4');
+      ovArgs.push(
+        '-filter_complex', ovFilters.join(';'),
+        '-map', `[${prevVideo}]`,
+        '-map', '0:a?',
+        ...videoArgs,
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'copy',
+        '-movflags', '+faststart',
+        ovPath,
+      );
+      await encode(ovArgs);
+      currentVideoPath = ovPath;
     }
 
     options.signal?.throwIfAborted();
@@ -908,7 +1334,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
             '-c:s',
             'mov_text',
             '-metadata:s:s:0',
-            'language=zho',
+            `language=${resolveSubtitleLanguageTag(options.subtitleLanguage)}`,
             '-movflags',
             '+faststart',
             subPath,
@@ -968,22 +1394,28 @@ export async function alignSequentialAudioTracks(
   for (const clip of clips) {
     signal?.throwIfAborted();
     clipStartTimes.push(Number(cursor.toFixed(3)));
-    let dur = clip.durationSec;
-    if (!dur || dur <= 0) {
+    const clipSpeed =
+      clip.speed !== undefined && Number.isFinite(clip.speed)
+        ? Math.max(0.5, Math.min(2.0, clip.speed))
+        : 1;
+    let dur: number;
+    if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
+      dur = Math.max(0.2, clip.trimEndSec - clip.trimStartSec) / clipSpeed;
+    } else if (clip.durationSec && clip.durationSec > 0) {
+      dur = clip.durationSec;
+    } else {
       const ext = path.extname(clip.path).toLowerCase();
       if (IMAGE_EXTENSIONS.has(ext)) {
         dur = 3;
       } else {
         try {
           const probe = await probeMedia(clip.path, signal);
-          dur = probe.durationSec > 0 ? probe.durationSec : 5;
+          const rawDur = probe.durationSec > 0 ? probe.durationSec : 5;
+          dur = Math.max(0.2, rawDur - Math.max(0, clip.trimStartSec ?? 0)) / clipSpeed;
         } catch {
-          dur = 5;
+          dur = 5 / clipSpeed;
         }
       }
-    }
-    if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
-      dur = Math.max(0.2, clip.trimEndSec - clip.trimStartSec);
     }
     cursor += dur;
   }
@@ -1027,15 +1459,24 @@ export async function alignSequentialAudioTracks(
       track.clipIndex !== undefined ? clipStartTimes[track.clipIndex] : undefined;
     const slotStart = mappedStart ?? clipStartTimes[voiceoverIdx] ?? nextVoiceoverSec;
     const startSec = Math.max(nextVoiceoverSec, slotStart);
-    let audioDur = 3;
-    try {
-      const probe = await probeMedia(track.path, signal);
-      if (probe.durationSec > 0) {
-        audioDur = probe.durationSec;
+    const trackSpeed =
+      track.speed !== undefined && Number.isFinite(track.speed)
+        ? Math.max(0.5, Math.min(2.0, track.speed))
+        : 1;
+    let rawAudioDur = 3;
+    if (track.durationSec !== undefined && track.durationSec > 0) {
+      rawAudioDur = track.durationSec;
+    } else {
+      try {
+        const probe = await probeMedia(track.path, signal);
+        if (probe.durationSec > 0) {
+          rawAudioDur = Math.max(0.2, probe.durationSec - Math.max(0, track.trimStartSec ?? 0));
+        }
+      } catch {
+        // Keep default duration fallback
       }
-    } catch {
-      // Keep default duration fallback
     }
+    const audioDur = rawAudioDur / trackSpeed;
     nextVoiceoverSec = startSec + Math.max(0.5, audioDur);
     voiceoverIdx =
       track.clipIndex !== undefined ? Math.max(voiceoverIdx, track.clipIndex + 1) : voiceoverIdx + 1;
@@ -1613,6 +2054,7 @@ export const ffmpegMedia = {
   transcodeVideoBufferToMp4,
   stitchClips,
   alignSequentialAudioTracks,
+  detectAudioActiveRange,
   buildSrtFromCues,
   buildSrtFromShots,
   detectRemakeShots,

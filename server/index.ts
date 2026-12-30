@@ -118,6 +118,7 @@ import {
   getMediaToolStatus,
   type MediaProbeResult,
   type StitchAudioInput,
+  type StitchOverlayInput,
   type StitchClipInput,
   type SubtitleCue,
 } from './media/ffmpeg.ts';
@@ -1736,6 +1737,7 @@ export async function createServer(
 
       const timeline = body.timeline;
       let absAudios: StitchAudioInput[] = [];
+      let absOverlays: StitchOverlayInput[] = [];
       let editorSettings: ReturnType<typeof editorRenderSettings> | undefined;
       const useEditorCaptions = body.burnSubtitles !== false && timeline?.burnSubtitles !== false;
       let subtitleCues: SubtitleCue[] | undefined = body.subtitles;
@@ -1762,6 +1764,7 @@ export async function createServer(
         const inputs = await resolveTimelineInputs(store, project, canvas, timeline, plan.clips, signal, id => canReadProject(c, id));
         absClips.push(...inputs.clips);
         absAudios = inputs.audio;
+        absOverlays = inputs.overlays;
 
         if (useEditorCaptions && timeline.subtitles?.length) {
           subtitleCues = timeline.subtitles.map((s) => ({
@@ -1883,11 +1886,15 @@ export async function createServer(
           clips: absClips,
           sourceProbes,
           audioTracks: absAudios,
+          overlays: absOverlays,
           outputPath: absOutputPath,
           width: dims.width,
           height: dims.height,
           fps: effectiveFps,
           keepClipAudio: effectiveKeepClipAudio,
+          duckBgm: timeline?.duckBgm,
+          loudnorm: timeline?.loudnorm,
+          subtitleLanguage: timeline?.subtitleLanguage,
           subtitlesSrt: timeline && useEditorCaptions && timeline.subtitles?.length ? undefined : resolvedSrt,
           burnSubtitles: body.burnSubtitles,
           subtitles: subtitleCues,

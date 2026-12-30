@@ -2,7 +2,7 @@ import type { CanvasGraph } from './canvas-groups.ts';
 import type { ModelPricing } from './model-pricing.ts';
 import type { AssetRef } from './asset-types.ts';
 import type { EditorSubtitleItem, ShotCaption, SubtitleStyleKind } from './editor-subtitle.ts';
-export type { EditorSubtitleItem, SubtitleStyleKind } from './editor-subtitle.ts';
+export type { EditorSubtitleItem, SubtitleStyleKind, SubtitleWordTiming } from './editor-subtitle.ts';
 import type { TelemetryPreferences } from './telemetry-consent.ts';
 import type {
   AgentApproval, AgentChoiceCard, AgentChoiceCardResponse,
@@ -309,6 +309,12 @@ export interface EditorTimelineClip {
   trimStartSec?: number;
   trimEndSec?: number;
   speed?: number;
+  zoom?: number;
+  zoomEnd?: number;
+  cropX?: number;
+  cropY?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
   volume?: number;
   muted?: boolean;
   brightness?: number;
@@ -322,15 +328,32 @@ export interface EditorTimelineClip {
   thumbnailUrl?: string;
 }
 
+export interface EditorOverlayItem {
+  id: string;
+  label?: string;
+  assetPath: string;
+  startSec: number;
+  durationSec: number;
+  x?: number;
+  y?: number;
+  scale?: number;
+  opacity?: number;
+  sourceProjectId?: string;
+}
+
 export interface EditorTimelineState {
   aspectRatio: '16:9' | '9:16' | '1:1' | '4:3';
   fps: number;
   resolution: '720p' | '1080p';
   clips: EditorTimelineClip[];
   subtitles: EditorSubtitleItem[];
+  overlays?: EditorOverlayItem[];
   defaultSubtitleStyle?: SubtitleStyleKind;
   burnSubtitles?: boolean;
   keepClipAudio?: boolean;
+  duckBgm?: boolean;
+  loudnorm?: boolean;
+  subtitleLanguage?: string;
   lastRenderedAssetPath?: string;
 }
 

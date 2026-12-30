@@ -2,6 +2,7 @@
 // AppKit bridge to rasterize each caption once, without requiring Xcode or npm
 // native modules. Only JSON data crosses into this fixed program.
 export const renderCaptions = String.raw`
+ObjC.import('Foundation')
 ObjC.import('AppKit')
 function run() {
   const data = $.NSString.stringWithContentsOfFileEncodingError('captions.json', $.NSUTF8StringEncoding, $())
@@ -19,7 +20,14 @@ function run() {
   const pad = Math.ceil(size * 0.15)
   const layouts = frames.map(frame => frame.map(cue => {
     const b = $(cue.text).boundingRectWithSizeOptionsAttributesContext(bounds, flags, attrs, $()).size
-    return { text: cue.text, style: cue.style, w: Math.ceil(b.width), h: Math.ceil(b.height) }
+    return {
+      text: cue.text,
+      style: cue.style,
+      highlightStart: typeof cue.highlightStart === 'number' ? cue.highlightStart : -1,
+      highlightLen: typeof cue.highlightLen === 'number' ? cue.highlightLen : 0,
+      w: Math.ceil(b.width),
+      h: Math.ceil(b.height),
+    }
   }))
   const strip = Math.max(1, ...layouts.map(rows => rows.reduce((h, row) => h + row.h + 2 * pad, 0)))
   if (strip > height * 0.92) throw Error('Subtitle is too long for the frame. Split it into shorter cues.')
@@ -31,19 +39,31 @@ function run() {
     let y = 0
     rows.slice().reverse().forEach(row => {
       const vivid = row.style === 'vivid'
-      if (vivid || row.style === 'classic') {
-        $.NSColor.colorWithCalibratedWhiteAlpha(0, vivid ? 0.64 : 0.84).setFill
+      const karaoke = row.style === 'karaoke'
+      if (vivid || karaoke || row.style === 'classic') {
+        $.NSColor.colorWithCalibratedWhiteAlpha(0, karaoke ? 0.72 : vivid ? 0.64 : 0.84).setFill
         $.NSBezierPath.fillRect($.NSMakeRect((width - row.w) / 2 - 2 * pad, y, row.w + 4 * pad, row.h + 2 * pad))
       }
       const rect = $.NSMakeRect(width * 0.05, y + pad, bounds.width, row.h)
-      if (!row.style || row.style === 'cinema') {
-        attrs.setObjectForKey($(row.style ? 4 : 10), $.NSStrokeWidthAttributeName)
+      const yellow = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1, 220/255, 50/255, 1)
+      if (karaoke && row.highlightStart >= 0 && row.highlightLen > 0 && row.highlightStart + row.highlightLen <= row.text.length) {
+        attrs.setObjectForKey($.NSColor.whiteColor, $.NSForegroundColorAttributeName)
+        attrs.setObjectForKey($(0), $.NSStrokeWidthAttributeName)
+        const str = $.NSMutableAttributedString.alloc.init
+        str.replaceCharactersInRangeWithString($.NSMakeRange(0, 0), $(row.text))
+        str.setAttributesRange(attrs, $.NSMakeRange(0, row.text.length))
+        str.addAttributeValueRange($.NSForegroundColorAttributeName, yellow, $.NSMakeRange(row.highlightStart, row.highlightLen))
+        str.drawWithRectOptionsContext(rect, flags, $())
+      } else {
+        if (!row.style || row.style === 'cinema') {
+          attrs.setObjectForKey($(row.style ? 4 : 10), $.NSStrokeWidthAttributeName)
+          $(row.text).drawWithRectOptionsAttributesContext(rect, flags, attrs, $())
+        }
+        const color = vivid || karaoke ? yellow : $.NSColor.whiteColor
+        attrs.setObjectForKey(color, $.NSForegroundColorAttributeName)
+        attrs.setObjectForKey($(0), $.NSStrokeWidthAttributeName)
         $(row.text).drawWithRectOptionsAttributesContext(rect, flags, attrs, $())
       }
-      const color = vivid ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1, 220/255, 50/255, 1) : $.NSColor.whiteColor
-      attrs.setObjectForKey(color, $.NSForegroundColorAttributeName)
-      attrs.setObjectForKey($(0), $.NSStrokeWidthAttributeName)
-      $(row.text).drawWithRectOptionsAttributesContext(rect, flags, attrs, $())
       y += row.h + 2 * pad
     })
     $.NSGraphicsContext.restoreGraphicsState

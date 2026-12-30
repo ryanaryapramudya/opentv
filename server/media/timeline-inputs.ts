@@ -2,7 +2,7 @@ import type { CanvasDocument, EditorTimelineClip, EditorTimelineState, ProjectMe
 import type { ProjectAccess } from '../projects/source-access.ts';
 import type { ProjectStore } from '../projects/store.ts';
 import { resolveStitchAsset } from './asset-access.ts';
-import type { StitchAudioInput, StitchClipInput } from './ffmpeg.ts';
+import type { StitchAudioInput, StitchClipInput, StitchOverlayInput } from './ffmpeg.ts';
 import { cacheTimelineMedia } from './template-media.ts';
 
 export async function resolveTimelineInputs(
@@ -12,6 +12,7 @@ export async function resolveTimelineInputs(
   const projectId = project.id;
   const clips: StitchClipInput[] = [];
   const audio: StitchAudioInput[] = [];
+  const overlays: StitchOverlayInput[] = [];
   const videoTimelineClips = visuals.sort((a, b) => a.startSec - b.startSec);
   const resolveClipPath = async (clip: EditorTimelineClip) => {
     const owner = clip.sourceProjectId || projectId;
@@ -30,6 +31,10 @@ export async function resolveTimelineInputs(
       trimEndSec: cl.trimEndSec,
       durationSec: cl.durationSec,
       speed: cl.speed,
+      zoom: cl.zoom,
+      zoomEnd: cl.zoomEnd,
+      cropX: cl.cropX,
+      cropY: cl.cropY,
       volume: cl.volume,
       muted: cl.muted,
       brightness: cl.brightness,
@@ -52,9 +57,27 @@ export async function resolveTimelineInputs(
       startSec: cl.startSec,
       trimStartSec: cl.trimStartSec,
       durationSec: cl.durationSec,
+      speed: cl.speed,
+      fadeInSec: cl.fadeInSec,
+      fadeOutSec: cl.fadeOutSec,
       volume: cl.volume ?? (role === 'bgm' ? 0.25 : 1.0),
     });
   }
 
-  return { clips, audio };
+  for (const ov of timeline.overlays ?? []) {
+    const owner = ov.sourceProjectId || projectId;
+    if (!access(owner)) throw new Error('Asset not found');
+    const abs = await resolveStitchAsset(() => store.resolveAssetAbsolutePath(owner, ov.assetPath));
+    overlays.push({
+      path: abs,
+      startSec: ov.startSec,
+      durationSec: ov.durationSec,
+      x: ov.x,
+      y: ov.y,
+      scale: ov.scale,
+      opacity: ov.opacity,
+    });
+  }
+
+  return { clips, audio, overlays };
 }

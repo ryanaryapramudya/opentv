@@ -429,6 +429,7 @@
 .otv-ve-stage-layer {
   position: absolute;
   inset: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -510,6 +511,23 @@
   background: var(--caption-vivid-bar);
   color: var(--caption-yellow);
   font-weight: 700;
+}
+
+.otv-ve-subtitle-cue.style-karaoke {
+  background: rgba(0, 0, 0, 0.72);
+  color: var(--caption-white);
+  font-weight: 700;
+}
+
+.otv-ve-karaoke-word.is-active {
+  color: var(--caption-yellow);
+}
+
+.otv-ve-overlay-item {
+  position: absolute;
+  height: auto;
+  pointer-events: none;
+  z-index: 3;
 }
 
 .otv-ve-hidden-audio {

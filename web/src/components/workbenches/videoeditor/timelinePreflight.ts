@@ -56,6 +56,9 @@ export function computeExportSignature(t: EditorTimelineState): string {
     fps: t.fps,
     keepClipAudio: t.keepClipAudio,
     burnSubtitles: t.burnSubtitles,
+    duckBgm: t.duckBgm,
+    loudnorm: t.loudnorm,
+    subtitleLanguage: t.subtitleLanguage,
     defaultSubtitleStyle: t.defaultSubtitleStyle,
     clips: t.clips.map((c) => ({
       id: c.id,
@@ -69,6 +72,12 @@ export function computeExportSignature(t: EditorTimelineState): string {
       trimStartSec: c.trimStartSec,
       trimEndSec: c.trimEndSec,
       speed: c.speed,
+      zoom: c.zoom,
+      zoomEnd: c.zoomEnd,
+      cropX: c.cropX,
+      cropY: c.cropY,
+      fadeInSec: c.fadeInSec,
+      fadeOutSec: c.fadeOutSec,
       volume: c.volume,
       muted: c.muted,
       brightness: c.brightness,
@@ -78,6 +87,7 @@ export function computeExportSignature(t: EditorTimelineState): string {
       transitionIn: c.transitionIn,
       transitionDurationSec: c.transitionDurationSec,
     })),
+    overlays: t.overlays ?? [],
     subtitles: t.subtitles,
   });
 }

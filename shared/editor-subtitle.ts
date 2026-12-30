@@ -1,4 +1,10 @@
-export type SubtitleStyleKind = 'classic' | 'cinema' | 'vivid';
+export type SubtitleStyleKind = 'classic' | 'cinema' | 'vivid' | 'karaoke';
+
+export interface SubtitleWordTiming {
+  text: string;
+  startSec: number;
+  endSec: number;
+}
 
 export interface ShotCaption {
   dialogue?: string;
@@ -12,6 +18,7 @@ export interface EditorSubtitleItem {
   startSec: number;
   endSec: number;
   text: string;
+  words?: SubtitleWordTiming[];
 }
 
 // Media colors are independent of the application's light or dark theme.

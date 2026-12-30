@@ -33,6 +33,10 @@ import type {
   CanvasEdge,
   CanvasNode,
   CanvasNodeData,
+  EditorOverlayItem,
+  EditorSubtitleItem,
+  EditorTimelineClip,
+  EditorTimelineState,
   ModelDescriptor,
   ModelModality,
   NodeType,
@@ -2684,14 +2688,49 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       projectId: z.string().min(1),
       canvasId: z.string().optional(),
       clipPaths: z.array(z.string().min(1)).min(1),
+      clipConfigs: z
+        .array(
+          z.object({
+            trimStartSec: z.number().nonnegative().optional(),
+            trimEndSec: z.number().positive().optional(),
+            durationSec: z.number().positive().optional(),
+            speed: z.number().min(0.5).max(2).optional(),
+            zoom: z.number().min(1).max(3).optional(),
+            zoomEnd: z.number().min(1).max(3).optional(),
+            cropX: z.number().min(0).max(1).optional(),
+            cropY: z.number().min(0).max(1).optional(),
+            volume: z.number().nonnegative().max(4).optional(),
+            muted: z.boolean().optional(),
+          }),
+        )
+        .optional(),
       audioPaths: z
         .array(
           z.object({
             path: z.string().min(1),
             role: z.enum(['voiceover', 'bgm', 'sfx']).optional(),
             startSec: z.number().nonnegative().optional(),
+            trimStartSec: z.number().nonnegative().optional(),
+            durationSec: z.number().positive().optional(),
+            speed: z.number().min(0.5).max(2).optional(),
+            fadeInSec: z.number().nonnegative().max(10).optional(),
+            fadeOutSec: z.number().nonnegative().max(10).optional(),
+            autoTrimSilence: z.boolean().optional(),
             volume: z.number().nonnegative().max(4).optional(),
             loop: z.boolean().optional(),
+          }),
+        )
+        .optional(),
+      overlays: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            startSec: z.number().nonnegative().optional(),
+            durationSec: z.number().positive().optional(),
+            x: z.number().min(0).max(1).optional(),
+            y: z.number().min(0).max(1).optional(),
+            scale: z.number().min(0.05).max(1).optional(),
+            opacity: z.number().min(0).max(1).optional(),
           }),
         )
         .optional(),
@@ -2706,10 +2745,23 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             startSec: z.number().nonnegative(),
             endSec: z.number().positive(),
             text: z.string().min(1),
+            style: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
+            words: z
+              .array(
+                z.object({
+                  text: z.string().min(1),
+                  startSec: z.number().nonnegative(),
+                  endSec: z.number().positive(),
+                }),
+              )
+              .optional(),
           }),
         )
         .optional(),
       keepClipAudio: z.boolean().optional(),
+      duckBgm: z.boolean().optional(),
+      loudnorm: z.boolean().optional(),
+      subtitleLanguage: z.string().min(2).max(16).optional(),
     },
     handler: async (args, deps) => {
       const project = await deps.projectStore.getProject(String(args.projectId));
@@ -2718,8 +2770,23 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       const height = args.height ?? defaults.height;
       const fps = args.fps ?? 24;
 
+      const clipConfigs = Array.isArray(args.clipConfigs)
+        ? (args.clipConfigs as Array<{
+            trimStartSec?: number;
+            trimEndSec?: number;
+            durationSec?: number;
+            speed?: number;
+            zoom?: number;
+            zoomEnd?: number;
+            cropX?: number;
+            cropY?: number;
+            volume?: number;
+            muted?: boolean;
+          }>)
+        : [];
       const resolvedClips = await Promise.all(
-        (args.clipPaths as string[]).map(async (rel) => ({
+        (args.clipPaths as string[]).map(async (rel, idx) => ({
+          ...(clipConfigs[idx] ?? {}),
           path: await deps.projectStore.resolveAssetAbsolutePath(project.id, rel),
         })),
       );
@@ -2729,6 +2796,12 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
               path: string;
               role?: 'voiceover' | 'bgm' | 'sfx';
               startSec?: number;
+              trimStartSec?: number;
+              durationSec?: number;
+              speed?: number;
+              fadeInSec?: number;
+              fadeOutSec?: number;
+              autoTrimSilence?: boolean;
               volume?: number;
               loop?: boolean;
             }>).map(async (track) => ({
@@ -2737,6 +2810,23 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
                 project.id,
                 track.path,
               ),
+            })),
+          )
+        : [];
+
+      const resolvedOverlays = args.overlays
+        ? await Promise.all(
+            (args.overlays as Array<{
+              path: string;
+              startSec?: number;
+              durationSec?: number;
+              x?: number;
+              y?: number;
+              scale?: number;
+              opacity?: number;
+            }>).map(async (ov) => ({
+              ...ov,
+              path: await deps.projectStore.resolveAssetAbsolutePath(project.id, ov.path),
             })),
           )
         : [];
@@ -2754,6 +2844,12 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             kind: 'audio' as const,
             label: path.basename((args.audioPaths as Array<{ path: string }>)[i]?.path || track.path),
             relativePath: (args.audioPaths as Array<{ path: string }>)[i]?.path || path.basename(track.path),
+          })),
+          ...resolvedOverlays.map((ov, i) => ({
+            absPath: ov.path,
+            kind: (IMAGE_EXTENSIONS.has(path.extname(ov.path).toLowerCase()) ? 'image' : 'video') as 'image' | 'video',
+            label: path.basename((args.overlays as Array<{ path: string }>)[i]?.path || ov.path),
+            relativePath: (args.overlays as Array<{ path: string }>)[i]?.path || path.basename(ov.path),
           })),
         ],
         { signal: deps.signal },
@@ -2779,6 +2875,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           signal: deps.signal,
           clips: resolvedClips,
           audioTracks: resolvedAudio,
+          overlays: resolvedOverlays,
           outputPath,
           width,
           height,
@@ -2786,6 +2883,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           subtitlesSrt: args.subtitlesSrt,
           subtitles: args.subtitles,
           keepClipAudio: args.keepClipAudio ?? true,
+          duckBgm: args.duckBgm,
+          loudnorm: args.loudnorm,
+          subtitleLanguage: args.subtitleLanguage,
         });
         deps.signal?.throwIfAborted();
 
@@ -2821,6 +2921,267 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         finishExport?.({ outcome: deps.signal?.aborted ? 'cancelled' : 'failure', clipCount: resolvedClips.length, hasSubtitles, error });
         throw error;
       }
+    },
+  },
+  {
+    name: 'opentv_editor_get_timeline',
+    title: 'Get Video Editor Timeline',
+    description:
+      'Read the non-destructive Video Editor timeline state (clips, audio tracks, overlays, subtitles, mastering options) and available project media assets.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const canvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+      const editorNode = args.nodeId
+        ? canvas.nodes.find((n) => n.id === String(args.nodeId))
+        : canvas.nodes.find((n) => n.type === 'editor');
+      if (!editorNode || editorNode.type !== 'editor') {
+        throw new Error(
+          args.nodeId
+            ? `Editor node "${String(args.nodeId)}" not found on canvas "${canvas.id}".`
+            : `No editor node found on canvas "${canvas.id}". Create an editor node first.`,
+        );
+      }
+      const assets = await deps.projectStore.listAssets(projectId);
+      return {
+        projectId,
+        canvasId: canvas.id,
+        canvasRevision: canvas.revision,
+        nodeId: editorNode.id,
+        label: editorNode.data.label,
+        timeline: editorNode.data.editorTimeline ?? null,
+        availableAssets: assets.map((a) => ({
+          relativePath: a.relativePath,
+          kind: a.kind,
+          durationSec: a.durationSec,
+          width: a.width,
+          height: a.height,
+        })),
+      };
+    },
+  },
+  {
+    name: 'opentv_editor_update_timeline',
+    title: 'Update Video Editor Timeline',
+    description:
+      'Non-destructively update a Video Editor node timeline (clips, trim/speed/zoom/zoomEnd/fades, overlays, karaoke subtitles, BGM ducking, loudnorm, subtitleLanguage) with optional autoTrimSilence and autoAlignAudio.',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+      expectedRevision: EXPECTED_REVISION_SCHEMA,
+      aspectRatio: z.enum(['16:9', '9:16', '1:1', '4:3']).optional(),
+      fps: z.number().int().min(12).max(60).optional(),
+      resolution: z.enum(['720p', '1080p']).optional(),
+      keepClipAudio: z.boolean().optional(),
+      burnSubtitles: z.boolean().optional(),
+      duckBgm: z.boolean().optional(),
+      loudnorm: z.boolean().optional(),
+      subtitleLanguage: z.string().min(2).max(16).optional(),
+      defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
+      clips: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            label: z.string(),
+            track: z.enum(['video', 'audio-vo', 'audio-bgm', 'audio-sfx']),
+            assetPath: z.string().min(1),
+            kind: z.enum(['video', 'image', 'audio']),
+            startSec: z.number().nonnegative(),
+            durationSec: z.number().positive(),
+            sourceDurationSec: z.number().positive().optional(),
+            trimStartSec: z.number().nonnegative().optional(),
+            trimEndSec: z.number().positive().optional(),
+            speed: z.number().min(0.5).max(2).optional(),
+            zoom: z.number().min(1).max(3).optional(),
+            zoomEnd: z.number().min(1).max(3).optional(),
+            cropX: z.number().min(0).max(1).optional(),
+            cropY: z.number().min(0).max(1).optional(),
+            fadeInSec: z.number().nonnegative().max(10).optional(),
+            fadeOutSec: z.number().nonnegative().max(10).optional(),
+            volume: z.number().nonnegative().max(4).optional(),
+            muted: z.boolean().optional(),
+            brightness: z.number().min(-1).max(1).optional(),
+            contrast: z.number().min(0).max(3).optional(),
+            saturation: z.number().min(0).max(3).optional(),
+            filterPreset: z.enum(['none', 'cinema', 'noir', 'warm', 'cool', 'vivid']).optional(),
+            transitionIn: z.enum(['none', 'fade', 'dissolve', 'wipeleft', 'wiperight', 'slideleft']).optional(),
+            transitionDurationSec: z.number().nonnegative().max(3).optional(),
+            sourceNodeId: z.string().optional(),
+            sourceProjectId: z.string().optional(),
+          }),
+        )
+        .optional(),
+      subtitles: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            startSec: z.number().nonnegative(),
+            endSec: z.number().positive(),
+            text: z.string().min(1),
+            style: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
+            words: z
+              .array(
+                z.object({
+                  text: z.string().min(1),
+                  startSec: z.number().nonnegative(),
+                  endSec: z.number().positive(),
+                }),
+              )
+              .optional(),
+          }),
+        )
+        .optional(),
+      overlays: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            label: z.string().optional(),
+            assetPath: z.string().min(1),
+            startSec: z.number().nonnegative(),
+            durationSec: z.number().positive(),
+            x: z.number().min(0).max(1).optional(),
+            y: z.number().min(0).max(1).optional(),
+            scale: z.number().min(0.05).max(1).optional(),
+            opacity: z.number().min(0).max(1).optional(),
+            sourceProjectId: z.string().optional(),
+          }),
+        )
+        .optional(),
+      autoTrimSilence: z.boolean().optional(),
+      autoAlignAudio: z.boolean().optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const expectedRevision = args.expectedRevision ? String(args.expectedRevision) : undefined;
+      const previewCanvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+      const targetNode = args.nodeId
+        ? previewCanvas.nodes.find((n) => n.id === String(args.nodeId))
+        : previewCanvas.nodes.find((n) => n.type === 'editor');
+      if (!targetNode || targetNode.type !== 'editor') {
+        throw new Error(
+          args.nodeId
+            ? `Editor node "${String(args.nodeId)}" not found on canvas "${previewCanvas.id}".`
+            : `No editor node found on canvas "${previewCanvas.id}". Create an editor node first.`,
+        );
+      }
+      const baseTimeline: EditorTimelineState = targetNode.data.editorTimeline ?? {
+        aspectRatio: '9:16',
+        fps: 24,
+        resolution: '1080p',
+        clips: [],
+        subtitles: [],
+      };
+      let nextClips: EditorTimelineClip[] = args.clips
+        ? (args.clips as EditorTimelineClip[]).map((c) => ({ ...c }))
+        : baseTimeline.clips.map((c) => ({ ...c }));
+
+      if (args.autoTrimSilence) {
+        const updated: EditorTimelineClip[] = [];
+        for (const clip of nextClips) {
+          if (clip.track !== 'video' && clip.kind === 'audio' && clip.trimStartSec === undefined && clip.trimEndSec === undefined) {
+            const absPath = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
+            const active = await ffmpegMedia.detectAudioActiveRange(absPath, { signal: deps.signal });
+            if (active.trimmed) {
+              const sp = clip.speed !== undefined && Number.isFinite(clip.speed) ? Math.max(0.5, Math.min(2, clip.speed)) : 1;
+              updated.push({
+                ...clip,
+                sourceDurationSec: active.sourceDurationSec,
+                trimStartSec: active.startSec,
+                trimEndSec: active.endSec,
+                durationSec: Math.max(0.2, Number(((active.endSec - active.startSec) / sp).toFixed(3))),
+              });
+              continue;
+            }
+          }
+          updated.push(clip);
+        }
+        nextClips = updated;
+      }
+
+      if (args.autoAlignAudio) {
+        const videoClips = nextClips.filter((c) => c.track === 'video').sort((a, b) => a.startSec - b.startSec);
+        const audioClips = nextClips.filter((c) => c.track !== 'video');
+        if (videoClips.length > 0 && audioClips.length > 0) {
+          const videoInputs = await Promise.all(
+            videoClips.map(async (c) => ({
+              path: await deps.projectStore.resolveAssetAbsolutePath(c.sourceProjectId || projectId, c.assetPath),
+              trimStartSec: c.trimStartSec,
+              trimEndSec: c.trimEndSec,
+              durationSec: c.durationSec,
+              speed: c.speed,
+            })),
+          );
+          const audioInputs = await Promise.all(
+            audioClips.map(async (c) => ({
+              path: await deps.projectStore.resolveAssetAbsolutePath(c.sourceProjectId || projectId, c.assetPath),
+              role: (c.track === 'audio-bgm' ? 'bgm' : c.track === 'audio-sfx' ? 'sfx' : 'voiceover') as 'voiceover' | 'bgm' | 'sfx',
+              trimStartSec: c.trimStartSec,
+              durationSec: c.trimEndSec !== undefined && c.trimStartSec !== undefined ? c.trimEndSec - c.trimStartSec : c.durationSec,
+              speed: c.speed,
+              volume: c.volume,
+            })),
+          );
+          const aligned = await ffmpegMedia.alignSequentialAudioTracks(videoInputs, audioInputs, deps.signal);
+          const alignedById = new Map(audioClips.map((c, i) => [c.id, aligned[i]?.startSec]));
+          nextClips = nextClips.map((c) => {
+            const startSec = alignedById.get(c.id);
+            return startSec !== undefined ? { ...c, startSec } : c;
+          });
+        }
+      }
+
+      const nextTimeline: EditorTimelineState = {
+        ...baseTimeline,
+        ...(args.aspectRatio !== undefined ? { aspectRatio: args.aspectRatio } : {}),
+        ...(args.fps !== undefined ? { fps: args.fps } : {}),
+        ...(args.resolution !== undefined ? { resolution: args.resolution } : {}),
+        ...(args.keepClipAudio !== undefined ? { keepClipAudio: args.keepClipAudio } : {}),
+        ...(args.burnSubtitles !== undefined ? { burnSubtitles: args.burnSubtitles } : {}),
+        ...(args.duckBgm !== undefined ? { duckBgm: args.duckBgm } : {}),
+        ...(args.loudnorm !== undefined ? { loudnorm: args.loudnorm } : {}),
+        ...(args.subtitleLanguage !== undefined ? { subtitleLanguage: args.subtitleLanguage } : {}),
+        ...(args.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.defaultSubtitleStyle } : {}),
+        clips: nextClips,
+        subtitles: args.subtitles ? (args.subtitles as EditorSubtitleItem[]) : baseTimeline.subtitles,
+        ...(args.overlays !== undefined ? { overlays: args.overlays as EditorOverlayItem[] } : {}),
+      };
+
+      const { canvas, meta: node } = await deps.projectStore.mutateCanvas<CanvasNode>(
+        projectId,
+        previewCanvas.id,
+        async (current) => {
+          const idx = current.nodes.findIndex((n) => n.id === targetNode.id);
+          if (idx < 0) throw new Error(`Editor node not found: ${targetNode.id}`);
+          const existing = current.nodes[idx]!;
+          const updatedNode: CanvasNode = {
+            ...existing,
+            data: {
+              ...existing.data,
+              editorTimeline: nextTimeline,
+              aspectRatio: nextTimeline.aspectRatio,
+              resolution: nextTimeline.resolution,
+              fps: nextTimeline.fps,
+            },
+          };
+          const nodes = [...current.nodes];
+          nodes[idx] = updatedNode;
+          return { patch: { nodes }, meta: updatedNode };
+        },
+        expectedRevision ? { expectedRevision } : undefined,
+      );
+      reportCanvasCommit(deps, canvas, node);
+      return {
+        canvasId: canvas.id,
+        canvasRevision: canvas.revision,
+        nodeId: node.id,
+        timeline: nextTimeline,
+      };
     },
   },
   {
@@ -3477,6 +3838,8 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_list_models: 'execution',
   opentv_local_h3_status: 'execution',
   opentv_stitch_video: 'export',
+  opentv_editor_get_timeline: 'canvas',
+  opentv_editor_update_timeline: 'canvas',
   opentv_export_project: 'export',
   opentv_list_templates: 'export',
   opentv_instantiate_template: 'export',

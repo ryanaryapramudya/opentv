@@ -62,6 +62,82 @@ function resolveMediaSrc(projectId: string | null, clip: EditorTimelineClip): st
   return resolveMediaCandidates(projectId, clip)[0] ?? '';
 }
 
+function getPreviewVisualStyle(
+  clip: EditorTimelineClip,
+  playheadSec: number,
+): React.CSSProperties {
+  const filter = getPreviewCssFilter(clip);
+  const zoomStart =
+    clip.zoom !== undefined && Number.isFinite(clip.zoom)
+      ? clampNum(clip.zoom, 1, 3)
+      : 1;
+  const zoomEnd =
+    clip.zoomEnd !== undefined && Number.isFinite(clip.zoomEnd)
+      ? clampNum(clip.zoomEnd, 1, 3)
+      : zoomStart;
+  const progress =
+    clip.durationSec > 0
+      ? clampNum((playheadSec - clip.startSec) / clip.durationSec, 0, 1)
+      : 0;
+  const zoom = zoomStart + (zoomEnd - zoomStart) * progress;
+  if (zoom <= 1.001) {
+    return { filter };
+  }
+  const cropX =
+    clip.cropX !== undefined && Number.isFinite(clip.cropX)
+      ? clampNum(clip.cropX, 0, 1)
+      : 0.5;
+  const cropY =
+    clip.cropY !== undefined && Number.isFinite(clip.cropY)
+      ? clampNum(clip.cropY, 0, 1)
+      : 0.5;
+  return {
+    filter,
+    transform: `scale(${zoom.toFixed(4)})`,
+    transformOrigin: `${(cropX * 100).toFixed(2)}% ${(cropY * 100).toFixed(2)}%`,
+  };
+}
+
+function renderKaraokeText(
+  sub: EditorTimelineState['subtitles'][number],
+  playheadSec: number,
+): React.ReactNode {
+  const tokens = sub.text.split(/(\s+)/);
+  const words = tokens.filter((t) => t.trim().length > 0);
+  if (words.length === 0) return sub.text;
+  let activeWordIdx = 0;
+  if (sub.words && sub.words.length > 0) {
+    const found = sub.words.findIndex((w) => playheadSec >= w.startSec && playheadSec < w.endSec);
+    activeWordIdx = found >= 0 ? found : playheadSec >= sub.endSec ? words.length - 1 : 0;
+  } else {
+    const dur = Math.max(0.01, sub.endSec - sub.startSec);
+    const totalWeight = words.reduce((s, w) => s + Math.max(1, w.length), 0);
+    const elapsed = clampNum(playheadSec - sub.startSec, 0, dur);
+    let acc = 0;
+    for (let i = 0; i < words.length; i++) {
+      acc += (dur * Math.max(1, words[i].length)) / totalWeight;
+      if (elapsed <= acc) {
+        activeWordIdx = i;
+        break;
+      }
+      activeWordIdx = i;
+    }
+  }
+  let wordCounter = -1;
+  return tokens.map((tok, i) => {
+    if (!tok.trim()) return tok;
+    wordCounter += 1;
+    return (
+      <span
+        key={i}
+        className={wordCounter === activeWordIdx ? 'otv-ve-karaoke-word is-active' : 'otv-ve-karaoke-word'}
+      >
+        {tok}
+      </span>
+    );
+  });
+}
+
 function getTransitionLayerStyle(
   transitionType: string,
   progress: number,
@@ -378,14 +454,14 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
                     playsInline
                     muted
                     preload="auto"
-                    style={{ filter: getPreviewCssFilter(outgoingClip) }}
+                    style={getPreviewVisualStyle(outgoingClip, playheadSec)}
                   />
                 ) : (
                   <img
                     src={outgoingUrl}
                     alt={outgoingClip.label}
                     draggable={false}
-                    style={{ filter: getPreviewCssFilter(outgoingClip) }}
+                    style={getPreviewVisualStyle(outgoingClip, playheadSec)}
                   />
                 )}
               </div>
@@ -409,7 +485,7 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
                     src={activeUrl}
                     playsInline
                     preload="auto"
-                    style={{ filter: getPreviewCssFilter(activeClip) }}
+                    style={getPreviewVisualStyle(activeClip, playheadSec)}
                     onLoadedMetadata={(e) => {
                       const el = e.currentTarget;
                       const targetTime = computeClipTargetTime(
@@ -452,7 +528,7 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
                     src={activeUrl}
                     alt={activeClip.label}
                     draggable={false}
-                    style={{ filter: getPreviewCssFilter(activeClip) }}
+                    style={getPreviewVisualStyle(activeClip, playheadSec)}
                     onError={() => {
                       setMediaFailState((prev) => ({
                         key: activeMediaKey,
@@ -492,6 +568,51 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
               </div>
             )}
 
+            {!media.waiting &&
+              (timeline.overlays ?? [])
+                .filter(
+                  (ov) =>
+                    playheadSec >= ov.startSec &&
+                    playheadSec < ov.startSec + ov.durationSec,
+                )
+                .map((ov) => {
+                  const owner = ov.sourceProjectId || projectId;
+                  const src = owner ? api.getAssetFileUrl(owner, ov.assetPath) : '';
+                  if (!src) return null;
+                  const scale = clampNum(ov.scale ?? 0.25, 0.05, 1);
+                  const ox = clampNum(ov.x ?? 0.5, 0, 1);
+                  const oy = clampNum(ov.y ?? 0.5, 0, 1);
+                  const opacity = clampNum(ov.opacity ?? 1, 0, 1);
+                  const isVideo = /\.(mp4|mov|webm|m4v)$/i.test(ov.assetPath);
+                  const style: React.CSSProperties = {
+                    width: `${(scale * 100).toFixed(2)}%`,
+                    left: `${(ox * 100).toFixed(2)}%`,
+                    top: `${(oy * 100).toFixed(2)}%`,
+                    transform: `translate(-${(ox * 100).toFixed(2)}%, -${(oy * 100).toFixed(2)}%)`,
+                    opacity,
+                  };
+                  return isVideo ? (
+                    <video
+                      key={ov.id}
+                      className="otv-ve-overlay-item"
+                      src={src}
+                      muted
+                      playsInline
+                      autoPlay={playing}
+                      style={style}
+                    />
+                  ) : (
+                    <img
+                      key={ov.id}
+                      className="otv-ve-overlay-item"
+                      src={src}
+                      alt={ov.label ?? 'Overlay'}
+                      draggable={false}
+                      style={style}
+                    />
+                  );
+                })}
+
             {!media.waiting && snapshot.subtitles.length > 0 && (
               <div className="otv-ve-subtitle-overlay" aria-live="polite" style={{
                 '--caption-white': subtitleInk.white,
@@ -507,7 +628,9 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
                       key={sub.id}
                       className={`otv-ve-subtitle-cue style-${styleKind}`}
                     >
-                      {sub.text}
+                      {styleKind === 'karaoke'
+                        ? renderKaraokeText(sub, playheadSec)
+                        : sub.text}
                     </div>
                   );
                 })}
