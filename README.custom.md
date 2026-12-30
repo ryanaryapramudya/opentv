@@ -1,0 +1,106 @@
+# OpenTV Pro Editor Fork (`custom/pro-editor`)
+
+Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difokuskan pada **otomasi video editing non-destruktif**, **audio mastering**, **sinkronisasi TTS berbasis kecepatan**, **analisis audio lokal**, **deteksi bukaan bibir visual**, dan **transkripsi kata-per-kata (karaoke)** tanpa biaya kredit tambahan.
+
+> **Upstream:** `https://github.com/nexu-io/opentv` (`upstream/main` di commit `4fc94d8`)  
+> **Branch kustom:** `custom/pro-editor`  
+> **Catatan kompatibilitas:** Semua field baru pada `EditorTimelineClip`, `EditorOverlayItem`, `EditorSubtitleItem`, dan `EditorTimelineState` bersifat opsional (backward-compatible dengan proyek OpenTV lama).
+
+---
+
+## Ringkasan Fitur Tambahan
+
+### 1. Audio Mastering & Timing (Fase 1)
+- **Audio/TTS `speed` dengan Keep Pitch (`atempo` 0.5×–2.0×)** — mempercepat stem VO tanpa membuat nada melengking; tersedia kontrol preset (`1x`, `1.2x`, `1.3x`, `1.4x`) & slider di `EditorInspector`.
+- **Perbaikan `alignSequentialAudioTracks()`** — menghitung `clip.speed`, `track.speed`, dan `freezeEndSec` saat menyusun urutan `startSec`.
+- **Auto-trim silence (`detectAudioActiveRange`)** — memakai FFmpeg `silencedetect` untuk memangkas hening awal dan akhir (termasuk `silence_end` tepat di EOF).
+- **Audio fade-in/out (`afade`)**, **BGM auto-ducking (`sidechaincompress` + `apad` sidechain)** agar BGM tetap lanjut setelah VO terakhir selesai, dan **loudness normalization (`loudnorm=I=-14:TP=-1.5:LRA=11`)**.
+- **Bahasa subtitle dinamis** — menghapus hardcode `language=zho` pada muxing `mov_text` (default `und`, map otomatis `id → ind`, `en → eng`, `zh → zho`, `ja → jpn`, `ko → kor`).
+- **Live CSS zoom/crop preview** di `EditorPreviewMonitor` yang match 1:1 dengan rumus `scale + crop` FFmpeg.
+
+### 2. Visual Dynamics, Karaoke & MCP Non-Destruktif (Fase 2)
+- **Dynamic Zoom Keyframe (`zoomEnd`)** — smooth push-in/pull-out pada video maupun gambar diam via FFmpeg `zoompan`, lengkap dengan live preview dan preset (`Static`, `Push +15%`, `Pull -15%`).
+- **Graphics & PiP Overlays (`overlays[]`)** — composite gambar/video (logo, watermark, CTA card PNG, B-roll PiP) dengan `startSec`, `durationSec`, `x`, `y`, `scale`, `opacity`.
+- **Subtitle Karaoke Pop-in (`style: 'karaoke'`)**:
+  - Jalur `libass` (`editor-captions.ts`): `Style: karaoke` + tag sweep `{\kf<cs>}`.
+  - Jalur macOS tanpa `libass` (`appkit-captions.ts`): highlight per kata kuning `#ffdc32` via `NSMutableAttributedString` (JXA/AppKit).
+
+### 3. Template Plug-and-Play & Kontrol Presisi (Fase 3A)
+- **`preservePitch` eksplisit** — `true` (default, `atempo`), `false` (`asetrate`), plus `el.preservesPitch` eksplisit di preview browser.
+- **`zoomKeyframes[]` + `zoomEasing`** (`linear`, `easeInOut`, `easeOut`) — ubah zoom & titik fokus di tengah klip panjang tanpa split manual.
+- **`freezeEndSec`** — tahan frame terakhir (`tpad=stop_mode=clone`) hingga 10 detik untuk ending.
+- **`duckOptions`** (`threshold`, `ratio`, `attackMs`, `releaseMs`, `makeup`), **`highpassHz`**, dan **`volumeKeyframes[]`**.
+- **Render tes rentang parsial** (`rangeStartSec`, `rangeEndSec`) di `opentv_stitch_video`.
+- **`analyzeAudioActivity()`** — analisis energi RMS PCM `16 kHz` lokal untuk membaca `firstOnsetSec`, `lastSpeechEndSec`, dan `speechWindows[]`.
+- **`syncFromNodes` & `dryRun`** di `opentv_editor_update_timeline` (dengan `silenceNoiseDb`, `minSilenceSec`, `silencePaddingSec` + laporan `changes: { syncedNodes, trimmed, aligned }`).
+- **Preset lintas proyek bebas path** (`opentv_editor_export_preset` & `opentv_editor_apply_preset`).
+
+### 4. Polish FFmpeg LGPL (Fase 3A.5)
+- **`trimEndSec`** pada `audioPaths` di `opentv_stitch_video`.
+- **`denoise`** (`afftdn=nf=-25`) & **`vocalEq`** (`equalizer` mid-presence `3 kHz +3 dB`, cut `250 Hz -2 dB`).
+- **`muteRanges[]`** (mute potongan detik tertentu di tengah 1 klip) & **`speedSegments[]`** (multi-speed dalam 1 klip video tanpa split).
+- **Animated overlay** (`fadeInSec`, `fadeOutSec`, `slideFrom: 'none' | 'left' | 'right' | 'top' | 'bottom'`).
+- **`autoColorMatch`** (`signalstats`) & **`audioCrossfadeSec`** (fade halus sync-safe di potongan antar klip).
+- **Fix FFmpeg LGPL bawaan OpenTV** — mengganti filter GPL `eq` (tidak ada di FFmpeg bawaan OpenTV macOS) dengan filter LGPL **`lutyuv` + `hue`**, memperbaiki preset warna (`noir`, `cinema`, `vivid`), slider brightness/contrast/saturation, dan `autoColorMatch`.
+
+### 5. Persepsi Lokal: Bibir Visual & Word-Level Whisper (Fase 3B)
+- **`scripts/editor-ai/analyze_lip_activity.py`** — MediaPipe Tasks API (`FaceLandmarker`, model `~3.6 MB`), mendeteksi `speakingWindows[]` (*Mouth Aspect Ratio* + delta bibir) dan `suggestedCrop` (`cropX`, `cropY`).
+- **`scripts/editor-ai/transcribe_words.py`** — `faster-whisper` (`CPU int8`, `vad_filter=True`, `word_timestamps=True`). Audio di-decode lewat FFmpeg bawaan OpenTV ke array `float32` sehingga bebas konflik `PyAV`.
+
+---
+
+## Tool MCP Editor
+
+| Tool | Fungsi |
+|---|---|
+| `opentv_editor_get_timeline` | Baca state timeline editor + daftar aset media proyek |
+| `opentv_editor_update_timeline` | Edit timeline non-destruktif (`syncFromNodes`, `autoTrimSilence`, `autoAlignAudio`, `dryRun`) |
+| `opentv_editor_analyze_audio` | Profil energi RMS PCM lokal (onset, jeda, `speechWindows`) |
+| `opentv_editor_detect_lips` | Deteksi bukaan bibir visual & `suggestedCrop` (MediaPipe) |
+| `opentv_editor_transcribe_words` | Transkripsi per kata + `subtitleItems` karaoke (faster-whisper) |
+| `opentv_editor_export_preset` | Ekspor resep timeline bebas path file |
+| `opentv_editor_apply_preset` | Terapkan resep timeline ke canvas/proyek cabang (mendukung `dryRun`) |
+| `opentv_stitch_video` | Render MP4 final / tes parsial dengan seluruh opsi Fase 1–3A.5 |
+
+---
+
+## Menjalankan Lokal (Terisolasi dari Data OpenTV Asli)
+
+```bash
+OPENTV_SKIP_YTDLP_DOWNLOAD=1 npm ci --include=optional
+
+DEV_DATA="<path-ke-folder-dev-data>"
+mkdir -p "$DEV_DATA/config" "$DEV_DATA/projects" "$DEV_DATA/cache" "$DEV_DATA/openskydive"
+
+OPENTV_PORT=4319 \
+OPENTV_CONFIG_DIR="$DEV_DATA/config" \
+OPENTV_CONFIG_PATH="$DEV_DATA/config/config.json" \
+OPENTV_PROJECTS_DIR="$DEV_DATA/projects" \
+OPENTV_TEMPLATE_CACHE_DIR="$DEV_DATA/cache" \
+OPENTV_OPENSKYDIVE_HOME="$DEV_DATA/openskydive" \
+FFMPEG_PATH="/Applications/OpenTV.app/Contents/Resources/app-server/media/ffmpeg" \
+FFPROBE_PATH="/Applications/OpenTV.app/Contents/Resources/app-server/media/ffprobe" \
+npm run dev
+```
+
+*(Jangan membuka `OpenTV.app` asli bersamaan jika `OPENTV_PROJECTS_DIR` diarahkan ke folder proyek yang sama.)*
+
+### Setup Opsional Fase 3B (Python 3.12, tanpa PyTorch)
+
+```bash
+uv venv --python 3.12 ../editor-ai-venv
+uv pip install --python ../editor-ai-venv/bin/python mediapipe faster-whisper
+```
+
+Model `face_landmarker.task` (`~3.6 MB`) diunduh otomatis saat pertama kali dipakai (atau override Python path lewat `OPENTV_EDITOR_AI_PYTHON`).
+
+---
+
+## Sinkronisasi dengan Upstream (`nexu-io/opentv`)
+
+```bash
+git remote add upstream https://github.com/nexu-io/opentv.git   # sekali saja
+git fetch upstream
+git checkout main && git merge --ff-only upstream/main
+git checkout custom/pro-editor && git rebase upstream/main
+```

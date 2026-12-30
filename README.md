@@ -1,5 +1,8 @@
 <p align="center"><img src="docs/assets/readme/opentv-wordmark.svg" width="270" alt="OpenTV"></p>
 
+> [!NOTE]
+> **Custom Pro Editor Fork (`custom/pro-editor`)** — Fork ini menambahkan audio Keep Pitch, punch-in & keyframe zoom (`zoomKeyframes` + easing), `freezeEndSec`, `speedSegments`, `muteRanges`, BGM auto-ducking, `loudnorm`, `denoise`/`vocalEq`, `autoColorMatch` (LGPL `lutyuv`+`hue`), overlays animasi, subtitle karaoke (ASS + AppKit macOS), analisis audio/bibir visual MediaPipe, transkripsi per kata `faster-whisper`, dan 7 tool MCP non-destruktif. Lihat panduan lengkap di **[README.custom.md](README.custom.md)**.
+
 <p align="center"><strong>🎬 Open-Source Alternative to Higgsfield &amp; LibTV — 💸 Cut AI Video Cost 10×, 🚀 Ship 1M-View Viral Hits &amp; $100K Dramas</strong></p>
 
 > [!TIP]
