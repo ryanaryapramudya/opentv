@@ -54,6 +54,10 @@ import { studioPreview } from './preview.ts';
 import { extractFrameTool, type ExtractFrameArgs } from '../projects/extract-frame.ts';
 import { emitEvent, eventBus } from '../events.ts';
 import {
+  detectLipActivity,
+  transcribeWords,
+} from '../media/editor-ai.ts';
+import {
   detectRemakeShots,
   extractShotAssets,
   ffmpegMedia,
@@ -3455,6 +3459,68 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: 'opentv_editor_detect_lips',
+    title: 'Detect Visual Lip Activity',
+    description:
+      'Analyze a video clip locally using MediaPipe FaceLandmarker to detect visual mouth movement windows (speakingWindows) and median face bounding-box center (suggestedCrop cropX/cropY).',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      assetPath: z.string().min(1),
+      sampleFps: z.number().min(1).max(15).optional(),
+      marThreshold: z.number().min(0.02).max(0.8).optional(),
+      deltaThreshold: z.number().min(0.005).max(0.5).optional(),
+      minSpeakingSec: z.number().min(0.05).max(5).optional(),
+      mergeGapSec: z.number().min(0).max(3).optional(),
+    },
+    handler: async (args, deps) => {
+      const absPath = await deps.projectStore.resolveAssetAbsolutePath(
+        String(args.projectId),
+        String(args.assetPath),
+      );
+      const res = await detectLipActivity(absPath, {
+        sampleFps: args.sampleFps,
+        marThreshold: args.marThreshold,
+        deltaThreshold: args.deltaThreshold,
+        minSpeakingSec: args.minSpeakingSec,
+        mergeGapSec: args.mergeGapSec,
+        signal: deps.signal,
+      });
+      return { ...res };
+    },
+  },
+  {
+    name: 'opentv_editor_transcribe_words',
+    title: 'Transcribe Word-Level Timestamps',
+    description:
+      'Transcribe speech from an audio or video asset locally using faster-whisper (CPU int8, VAD enabled) returning word-level timestamps and karaoke-ready subtitleItems for opentv_editor_update_timeline.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      assetPath: z.string().min(1),
+      language: z.string().min(2).max(10).optional(),
+      modelSize: z.enum(['tiny', 'base', 'small']).optional(),
+      vadFilter: z.boolean().optional(),
+      offsetSec: z.number().nonnegative().optional(),
+      style: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
+    },
+    handler: async (args, deps) => {
+      const absPath = await deps.projectStore.resolveAssetAbsolutePath(
+        String(args.projectId),
+        String(args.assetPath),
+      );
+      const res = await transcribeWords(absPath, {
+        language: args.language,
+        modelSize: args.modelSize,
+        vadFilter: args.vadFilter,
+        offsetSec: args.offsetSec,
+        style: args.style,
+        signal: deps.signal,
+      });
+      return { ...res };
+    },
+  },
+  {
     name: 'opentv_editor_export_preset',
     title: 'Export Editor Timeline Preset',
     description:
@@ -4403,6 +4469,8 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_editor_get_timeline: 'canvas',
   opentv_editor_update_timeline: 'canvas',
   opentv_editor_analyze_audio: 'asset',
+  opentv_editor_detect_lips: 'asset',
+  opentv_editor_transcribe_words: 'asset',
   opentv_editor_export_preset: 'canvas',
   opentv_editor_apply_preset: 'canvas',
   opentv_export_project: 'export',
