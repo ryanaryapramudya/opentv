@@ -488,8 +488,20 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
     }
   }, [outgoingClip]);
 
-  // Sync all audio tracks (VO, BGM, SFX)
+  // Sync all audio tracks (VO, BGM, SFX) with live BGM ducking preview
   useEffect(() => {
+    const voSpeaking =
+      timeline.duckBgm === true &&
+      audioClips.some(
+        (c) =>
+          c.track === 'audio-vo' &&
+          !c.muted &&
+          playheadSec >= c.startSec &&
+          playheadSec < c.startSec + c.durationSec,
+      );
+    const duckRatio = clampNum(timeline.duckOptions?.ratio ?? 6, 1, 20);
+    const duckMultiplier = voSpeaking ? clampNum(1 / Math.pow(duckRatio, 0.55), 0.18, 0.85) : 1;
+
     for (const clip of audioClips) {
       const el = audioRefsMap.current.get(clip.id);
       if (!el) continue;
@@ -509,7 +521,9 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
       );
 
       el.muted = muted || Boolean(clip.muted) || isInMuteRange(clip, localSourceSec);
-      previewVolume.apply(el, evalClipVolume(clip, localSec), playing && isActive);
+      const baseVol = evalClipVolume(clip, localSec) ?? 1;
+      const effectiveVol = clip.track === 'audio-bgm' ? clampNum(baseVol * duckMultiplier, 0, 4) : baseVol;
+      previewVolume.apply(el, effectiveVol, playing && isActive);
       el.playbackRate = speed;
       if ('preservesPitch' in el) el.preservesPitch = clip.preservePitch !== false;
 
@@ -535,7 +549,7 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
         }
       }
     }
-  }, [audioClips, playheadSec, playing, muted, previewVolume, projectId]);
+  }, [audioClips, playheadSec, playing, muted, previewVolume, projectId, timeline.duckBgm, timeline.duckOptions]);
 
   const toggleFullscreen = async () => {
     const target = stageShellRef.current;
@@ -739,7 +753,7 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
                 })}
 
             {!media.waiting && snapshot.subtitles.length > 0 && (
-              <div className="otv-ve-subtitle-overlay" aria-live="polite" style={{
+              <div className={`otv-ve-subtitle-overlay${timeline.subtitleSafeZone === 'reels' ? ' is-reels' : ''}`} aria-live="polite" style={{
                 '--caption-white': subtitleInk.white,
                 '--caption-black': subtitleInk.black,
                 '--caption-classic-bar': subtitleInk.classicBar,

@@ -123,6 +123,9 @@ import {
   type SubtitleCue,
 } from './media/ffmpeg.ts';
 import { reviewCaptions } from './media/review-captions.ts';
+import { runEditorQaCheck } from './media/editor-qa.ts';
+import { detectLipActivity, transcribeWords } from './media/editor-ai.ts';
+import { readEditorTimelineSnapshots, saveEditorTimelineSnapshot } from './media/editor-history.ts';
 import { assetThumbnail } from './media/thumbnails.ts';
 import { isAssetAccessFailure, resolveStitchAsset } from './media/asset-access.ts';
 import { validateStitchInputs } from './media/stitch-inputs.ts';
@@ -1899,6 +1902,7 @@ export async function createServer(
           audioCrossfadeSec: timeline?.audioCrossfadeSec,
           lutPath: timeline?.lutPath ? await store.resolveAssetAbsolutePath(projectId, timeline.lutPath) : undefined,
           subtitleLanguage: timeline?.subtitleLanguage,
+          subtitleSafeZone: timeline?.subtitleSafeZone,
           subtitlesSrt: timeline && useEditorCaptions && timeline.subtitles?.length ? undefined : resolvedSrt,
           burnSubtitles: body.burnSubtitles,
           subtitles: subtitleCues,
@@ -2080,6 +2084,125 @@ export async function createServer(
         throw error;
       }
     });
+  });
+
+  api.post('/projects/:id/editor/ai-action', async (c) => {
+    const projectId = c.req.param('id');
+    if (!canReadProject(c, projectId)) return c.notFound();
+    // fail-open: allow empty request body for parameterless actions
+    const body = (await c.req.json().catch(() => ({}))) as {
+      action?: string;
+      canvasId?: string;
+      nodeId?: string;
+      assetPath?: string;
+      preset?: 'outdoor-breeze' | 'city-distant' | 'room-tone';
+      durationSec?: number;
+      language?: string;
+      maxWordsPerCue?: number;
+      restoreIndex?: number;
+    };
+    const action = String(body.action ?? '').trim();
+    const project = await store.getProject(projectId);
+    const canvas = body.canvasId ? await store.getCanvas(projectId, body.canvasId) : undefined;
+    const editorNode = canvas
+      ? (body.nodeId
+          ? canvas.nodes.find((n) => n.id === body.nodeId)
+          : canvas.nodes.find((n) => n.type === 'editor'))
+      : undefined;
+    const timeline = editorNode?.data.editorTimeline;
+
+    const resolveTarget = async (preferredTracks: ReadonlyArray<string>): Promise<{ rel: string; abs: string }> => {
+      if (body.assetPath && isSafeRelativeAssetPath(body.assetPath)) {
+        return { rel: body.assetPath, abs: await store.resolveAssetAbsolutePath(projectId, body.assetPath) };
+      }
+      if (timeline) {
+        for (const tr of preferredTracks) {
+          const hit = timeline.clips.find((cl) => cl.track === tr);
+          if (hit) {
+            return {
+              rel: hit.assetPath,
+              abs: await store.resolveAssetAbsolutePath(hit.sourceProjectId || projectId, hit.assetPath),
+            };
+          }
+        }
+      }
+      const fallbackOut = editorNode?.data.outputAssets?.[0]?.relativePath;
+      if (fallbackOut) {
+        return { rel: fallbackOut, abs: await store.resolveAssetAbsolutePath(projectId, fallbackOut) };
+      }
+      throw new Error('No matching media clip found on the timeline.');
+    };
+
+    try {
+      if (action === 'qa_check') {
+        const outRel =
+          (body.assetPath && isSafeRelativeAssetPath(body.assetPath) ? body.assetPath : undefined) ??
+          editorNode?.data.outputAssets?.[0]?.relativePath ??
+          timeline?.clips.find((cl) => cl.track === 'video')?.assetPath;
+        if (!outRel) return c.json({ error: 'No rendered video or video clip available for QA.' }, 400);
+        const abs = await store.resolveAssetAbsolutePath(projectId, outRel);
+        const qa = await runEditorQaCheck(abs, { timeline });
+        return c.json({ ok: true, action, assetPath: outRel, result: qa });
+      }
+      if (action === 'detect_lips') {
+        const target = await resolveTarget(['video']);
+        const res = await detectLipActivity(target.abs, { sampleFps: 4 });
+        return c.json({ ok: true, action, assetPath: target.rel, result: res });
+      }
+      if (action === 'detect_beats') {
+        const target = await resolveTarget(['audio-bgm', 'audio-sfx', 'audio-vo', 'video']);
+        const res = await ffmpegMedia.analyzeBeatGrid(target.abs);
+        return c.json({ ok: true, action, assetPath: target.rel, result: res });
+      }
+      if (action === 'transcribe_words') {
+        const target = await resolveTarget(['audio-vo', 'video']);
+        const res = await transcribeWords(target.abs, {
+          language: body.language,
+          modelSize: 'base',
+          style: 'karaoke',
+          maxWordsPerCue: body.maxWordsPerCue ?? 4,
+        });
+        return c.json({ ok: true, action, assetPath: target.rel, result: res });
+      }
+      if (action === 'generate_ambience') {
+        const preset = body.preset ?? 'outdoor-breeze';
+        const dur = Math.max(2, Math.min(300, Math.round(body.durationSec ?? 30)));
+        const filename = `ambience-${preset}-${randomUUID().slice(0, 6)}.wav`;
+        const rel = `assets/audio/${filename}`;
+        const abs = path.join(project.rootDir, rel);
+        const gen = await ffmpegMedia.generateAmbienceAudio(abs, { preset, durationSec: dur });
+        const asset = await store.registerExistingAsset(projectId, rel, {
+          kind: 'audio',
+          category: 'audio',
+          role: 'bgm',
+          canvasId: body.canvasId,
+          source: 'generated',
+          durationSec: gen.durationSec,
+        });
+        emitEvent({ type: 'assets:updated', projectId, canvasId: body.canvasId, payload: { asset } });
+        return c.json({ ok: true, action, asset, result: gen });
+      }
+      if (action === 'rollback') {
+        if (!canvas || !editorNode) return c.json({ error: 'Editor node not found.' }, 400);
+        const snapshots = await readEditorTimelineSnapshots(project.rootDir, editorNode.id);
+        if (typeof body.restoreIndex !== 'number') {
+          return c.json({
+            ok: true,
+            action,
+            snapshots: snapshots.map((s, index) => ({ index, savedAt: s.savedAt, reason: s.reason })),
+          });
+        }
+        const chosen = snapshots[body.restoreIndex];
+        if (!chosen) return c.json({ error: 'Snapshot index not found.' }, 404);
+        if (timeline) {
+          await saveEditorTimelineSnapshot(project.rootDir, editorNode.id, timeline, 'before_rollback');
+        }
+        return c.json({ ok: true, action, restoredFrom: { savedAt: chosen.savedAt, reason: chosen.reason }, timeline: chosen.timeline });
+      }
+      return c.json({ error: `Unknown editor AI action: ${action}` }, 400);
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 500);
+    }
   });
 
   api.get('/jobs', (c) => {

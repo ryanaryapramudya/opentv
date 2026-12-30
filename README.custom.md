@@ -49,6 +49,17 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 
 - **Persepsi & Polish Tambahan (Fase 3C):** `fitToWindows` otomatis di `opentv_editor_update_timeline` (set `startSec` + `speed` Keep Pitch ke target window dalam batas aman `minSpeed`/`maxSpeed` + laporan `overflowSec`/warning), generator ambience prosedural `opentv_editor_generate_ambience` (tanpa download model), dan dukungan **3D LUT `.cube` / `.3dl`** (`lutPath` via FFmpeg `lut3d`).
 
+### 6. Automasi Penuh & UI Parity (`#1–#9`)
+- **#1 Script-aware `opentv_editor_auto_match`** — transkripsi video 1× via Whisper + *monotonic DP alignment* (`alignExpectedTextsToWindows`) memakai `expectedText`, sehingga 1 bunyi noise/napas tidak menggeser stem berikutnya; fallback aman ke urutan multi-speaker lip/RMS.
+- **#2 Centroid Face Tracker (`analyze_lip_activity.py`)** — melacak wajah lintas frame berdasarkan jarak centroid (`trackId: speaker-0, ...`) dan mengeluarkan `facePath[]` (`{ t, trackId, cropX, cropY }`).
+- **#3 Closed-Loop `opentv_editor_auto_edit`** — 1 perintah (`syncFromNodes` → `autoTrimSilence` → opsional `autoJumpCut` → `fitToWindows` → `autoAlignAudio` → render → `runEditorQaCheck` → auto-remediasi `loudnorm` 1× bila LUFS/peak meleset).
+- **#4 Panel UI `AI Assistant Tools`** (`EditorInspector.tsx` + `POST /api/projects/:id/editor/ai-action`) — tombol langsung untuk `Check QA`, `Detect Beats`, `Detect Lips`, `Transcribe Karaoke`, `Add Breeze Ambience`, dan `Rollback`.
+- **#5 Beat / BPM Detection (`analyzeBeatGrid` + `opentv_editor_detect_beats`)** — ekstraksi PCM `16 kHz` onset flux + autokorelasi BPM & `beatTimes[]`.
+- **#6 Auto Jump-Cut & Auto-Reframe 16:9 → 9:16** — opsi `autoJumpCut` di `opentv_editor_update_timeline` memangkas dead-air di dalam klip video; `opentv_editor_auto_reframe` mengubah `facePath[]` menjadi `zoomKeyframes[]` halus.
+- **#7 Smart Subtitle Chunking & Reels/TikTok Safe-Zone** — `maxWordsPerCue` pada `opentv_editor_transcribe_words` memecah cue panjang jadi potongan pendek; `subtitleSafeZone: 'default' | 'reels'` (`8%` vs `18%` bawah, `6%` vs `10%` samping) pada ASS, macOS AppKit, preview CSS, preset, dan UI.
+- **#8 Optimasi Pass Intermediate** — `overlaid.mp4` dan `burnSubtitleVideo` otomatis memakai `intermediateVideoEncoderArgs` saat masih diikuti pass burn/trim.
+- **#9 Live BGM Ducking Preview** — `EditorPreviewMonitor` menurunkan volume `audio-bgm` secara real-time saat `duckBgm` aktif dan trek `audio-vo` sedang berbicara.
+
 ---
 
 ## Tool MCP Editor
@@ -56,17 +67,20 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 | Tool | Fungsi |
 |---|---|
 | `opentv_editor_get_timeline` | Baca state timeline editor + daftar aset media proyek |
-| `opentv_editor_update_timeline` | Edit timeline non-destruktif (`syncFromNodes`, `autoTrimSilence`, `autoAlignAudio`, `dryRun`) |
+| `opentv_editor_update_timeline` | Edit timeline non-destruktif (`syncFromNodes`, `autoTrimSilence`, `autoJumpCut`, `autoAlignAudio`, `subtitleSafeZone`, `dryRun`) |
+| `opentv_editor_auto_edit` | Orchestrator 1-klik closed-loop (`update` → render → `qa_check` → auto `loudnorm` 1×) |
 | `opentv_editor_analyze_audio` | Profil energi RMS PCM lokal (onset, jeda, `speechWindows`) |
-| `opentv_editor_detect_lips` | Deteksi bukaan bibir visual & `suggestedCrop` (MediaPipe) |
-| `opentv_editor_transcribe_words` | Transkripsi per kata + `subtitleItems` karaoke (faster-whisper) |
+| `opentv_editor_detect_beats` | Deteksi BPM & `beatTimes[]` (onset flux + autokorelasi PCM `16 kHz`) |
+| `opentv_editor_detect_lips` | Deteksi bukaan bibir visual, `trackId` centroid tracker, & `facePath[]` (MediaPipe) |
+| `opentv_editor_auto_reframe` | Hasilkan `zoomKeyframes[]` pengikut wajah dari `facePath[]` (16:9 → 9:16) |
+| `opentv_editor_transcribe_words` | Transkripsi per kata + `maxWordsPerCue` karaoke chunking (faster-whisper) |
 | `opentv_editor_generate_ambience` | Buat bed ambience stereo WAV loopable (`outdoor-breeze`, `city-distant`, `room-tone`) |
 | `opentv_editor_export_preset` | Ekspor resep timeline bebas path file |
 | `opentv_editor_apply_preset` | Terapkan resep timeline ke canvas/proyek cabang (mendukung `dryRun`) |
 | `opentv_editor_rollback` | Daftar / pulihkan hingga 10 snapshot timeline terakhir (`.opentv/editor-history/`) |
 | `opentv_editor_qa_check` | QA otomatis MP4 final (`blackdetect`, `freezedetect`, `ebur128`, clipping, VO overlap, contact sheet 4×3) |
-| `opentv_editor_auto_match` | Cocokkan daftar stem VO ke speaking window video (multi-speaker lip + fallback RMS) dengan confidence score |
-| `opentv_stitch_video` | Render MP4 final / tes parsial dengan seluruh opsi Fase 1–3C + 2× supersampled `zoompan` + 3-point WB color match |
+| `opentv_editor_auto_match` | Cocokkan daftar stem VO ke speaking window video (DP `expectedText` Whisper + multi-speaker lip + fallback RMS) |
+| `opentv_stitch_video` | Render MP4 final / tes parsial dengan seluruh opsi Fase 1–3C + `subtitleSafeZone` + pass intermediate cepat |
 
 ---
 

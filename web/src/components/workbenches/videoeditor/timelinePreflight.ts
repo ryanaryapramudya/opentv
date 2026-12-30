@@ -63,6 +63,7 @@ export function computeExportSignature(t: EditorTimelineState): string {
     audioCrossfadeSec: t.audioCrossfadeSec,
     lutPath: t.lutPath,
     subtitleLanguage: t.subtitleLanguage,
+    subtitleSafeZone: t.subtitleSafeZone,
     defaultSubtitleStyle: t.defaultSubtitleStyle,
     clips: t.clips.map((c) => ({
       id: c.id,

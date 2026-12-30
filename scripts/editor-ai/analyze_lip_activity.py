@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Detect multi-speaker visual lip movement and face crop centers via MediaPipe FaceLandmarker."""
+"""Multi-speaker visual lip-activity and centroid face tracking via MediaPipe FaceLandmarker."""
 
 import argparse
 import json
@@ -59,14 +59,14 @@ def build_windows(events, step_sec: float, duration_sec: float, merge_gap_sec: f
                 "mars": [s["mar"]],
                 "cxs": [s["cx"]],
                 "cys": [s["cy"]],
-                "zones": [s["zone"]],
+                "trackIds": [s["trackId"]],
             }
         elif s["t"] - cur["endSec"] <= merge_gap_sec + 1e-6:
             cur["endSec"] = t_end
             cur["mars"].append(s["mar"])
             cur["cxs"].append(s["cx"])
             cur["cys"].append(s["cy"])
-            cur["zones"].append(s["zone"])
+            cur["trackIds"].append(s["trackId"])
         else:
             raw.append(cur)
             cur = {
@@ -75,7 +75,7 @@ def build_windows(events, step_sec: float, duration_sec: float, merge_gap_sec: f
                 "mars": [s["mar"]],
                 "cxs": [s["cx"]],
                 "cys": [s["cy"]],
-                "zones": [s["zone"]],
+                "trackIds": [s["trackId"]],
             }
     if cur is not None:
         raw.append(cur)
@@ -84,15 +84,18 @@ def build_windows(events, step_sec: float, duration_sec: float, merge_gap_sec: f
     for w in raw:
         if w["endSec"] - w["startSec"] < min_speaking_sec:
             continue
-        dominant_zone = max(set(w["zones"]), key=w["zones"].count)
+        dom_track = max(set(w["trackIds"]), key=w["trackIds"].count)
+        med_cx = round(statistics.median(w["cxs"]), 3)
+        med_cy = round(statistics.median(w["cys"]), 3)
         out.append({
             "startSec": w["startSec"],
             "endSec": w["endSec"],
-            "zone": dominant_zone,
+            "trackId": dom_track,
+            "zone": zone_for_x(med_cx),
             "avgMar": round(statistics.fmean(w["mars"]), 4),
             "peakMar": round(max(w["mars"]), 4),
-            "cropX": round(statistics.median(w["cxs"]), 3),
-            "cropY": round(statistics.median(w["cys"]), 3),
+            "cropX": med_cx,
+            "cropY": med_cy,
         })
     return out
 
@@ -145,10 +148,15 @@ def main() -> int:
     duration_sec = total_frames / native_fps if native_fps > 0 and total_frames > 0 else 0.0
     step_sec = 1.0 / sample_fps
 
-    # Track per-zone previous MAR so multi-speaker scenes score actual lip movement per person
-    prev_mar_by_zone = {}
-    zone_events = {"left": [], "center": [], "right": []}
+    # Nearest-centroid face tracker so crossing speakers keep distinct MAR histories
+    active_tracks = {}  # track_id -> {cx, cy, mar, missed}
+    next_track_num = 0
+    max_assign_dist = 0.18
+    max_missed = max(2, int(round(sample_fps * 0.75)))
+
+    events_by_track = {}
     dominant_events = []
+    face_path = []
     face_centers_x = []
     face_centers_y = []
     samples_count = 0
@@ -173,11 +181,14 @@ def main() -> int:
             result = landmarker.detect(mp_image)
 
             if not result.face_landmarks:
-                prev_mar_by_zone.clear()
+                for tid in list(active_tracks.keys()):
+                    active_tracks[tid]["missed"] += 1
+                    if active_tracks[tid]["missed"] > max_missed:
+                        del active_tracks[tid]
                 continue
 
             face_frames += 1
-            candidates = []
+            detections = []
             for lm in result.face_landmarks:
                 xs = [p.x for p in lm]
                 ys = [p.y for p in lm]
@@ -186,32 +197,83 @@ def main() -> int:
                 cx = (min_x + max_x) / 2.0
                 cy = (min_y + max_y) / 2.0
                 area = (max_x - min_x) * (max_y - min_y)
-                zone = zone_for_x(cx)
                 mouth_h = dist2d(lm[UPPER_INNER_LIP], lm[LOWER_INNER_LIP])
                 mouth_w = max(1e-5, dist2d(lm[LEFT_MOUTH_CORNER], lm[RIGHT_MOUTH_CORNER]))
                 mar = mouth_h / mouth_w
-                prev_z = prev_mar_by_zone.get(zone)
-                delta = abs(mar - prev_z) if prev_z is not None else 0.0
-                prev_mar_by_zone[zone] = mar
-                is_active = mar >= mar_threshold or delta >= delta_threshold
-                # Favor actively speaking mouth movement over purely larger idle faces
-                score = (delta * 8.0) + (mar * 2.0 if is_active else 0.0) + (area * 0.5)
+                detections.append({"cx": cx, "cy": cy, "area": area, "mar": mar})
+
+            # Greedy nearest-centroid assignment
+            used_tracks = set()
+            pairs = []
+            for di, det in enumerate(detections):
+                for tid, tr in active_tracks.items():
+                    d = math.hypot(det["cx"] - tr["cx"], det["cy"] - tr["cy"])
+                    if d <= max_assign_dist:
+                        pairs.append((d, di, tid))
+            pairs.sort(key=lambda x: x[0])
+
+            assigned_det = {}
+            for _, di, tid in pairs:
+                if di in assigned_det or tid in used_tracks:
+                    continue
+                assigned_det[di] = tid
+                used_tracks.add(tid)
+
+            candidates = []
+            for di, det in enumerate(detections):
+                if di in assigned_det:
+                    tid = assigned_det[di]
+                    prev_mar = active_tracks[tid]["mar"]
+                    delta = abs(det["mar"] - prev_mar)
+                    active_tracks[tid] = {
+                        "cx": det["cx"],
+                        "cy": det["cy"],
+                        "mar": det["mar"],
+                        "missed": 0,
+                    }
+                else:
+                    tid = f"speaker-{next_track_num}"
+                    next_track_num += 1
+                    delta = 0.0
+                    active_tracks[tid] = {
+                        "cx": det["cx"],
+                        "cy": det["cy"],
+                        "mar": det["mar"],
+                        "missed": 0,
+                    }
+                    used_tracks.add(tid)
+
+                is_active = det["mar"] >= mar_threshold or delta >= delta_threshold
+                score = (delta * 8.0) + (det["mar"] * 2.0 if is_active else 0.0) + (det["area"] * 0.5)
                 ev = {
                     "t": round(t_sec, 3),
-                    "zone": zone,
-                    "mar": round(mar, 4),
+                    "trackId": tid,
+                    "zone": zone_for_x(det["cx"]),
+                    "mar": round(det["mar"], 4),
                     "delta": round(delta, 4),
-                    "cx": round(cx, 4),
-                    "cy": round(cy, 4),
-                    "area": area,
+                    "cx": round(det["cx"], 4),
+                    "cy": round(det["cy"], 4),
+                    "area": det["area"],
                     "active": is_active,
                     "score": score,
                 }
-                zone_events[zone].append(ev)
+                events_by_track.setdefault(tid, []).append(ev)
                 candidates.append(ev)
+
+            for tid in list(active_tracks.keys()):
+                if tid not in used_tracks:
+                    active_tracks[tid]["missed"] += 1
+                    if active_tracks[tid]["missed"] > max_missed:
+                        del active_tracks[tid]
 
             best = max(candidates, key=lambda c: c["score"])
             dominant_events.append(best)
+            face_path.append({
+                "t": best["t"],
+                "trackId": best["trackId"],
+                "cropX": round(best["cx"], 3),
+                "cropY": round(best["cy"], 3),
+            })
             face_centers_x.append(best["cx"])
             face_centers_y.append(best["cy"])
 
@@ -221,19 +283,22 @@ def main() -> int:
 
     speaking_windows = build_windows(dominant_events, step_sec, duration_sec, merge_gap_sec, min_speaking_sec)
     speaker_tracks = []
-    for zone_name in ("left", "center", "right"):
-        evs = zone_events[zone_name]
-        if not evs:
+    for tid, evs in events_by_track.items():
+        if len(evs) < 2 and len(events_by_track) > 1:
             continue
         wins = build_windows(evs, step_sec, duration_sec, merge_gap_sec, min_speaking_sec)
         mar_vals = [e["mar"] for e in evs]
-        activity_score = round(statistics.pstdev(mar_vals) * 10.0 + sum(1 for e in evs if e["active"]) / max(1, len(evs)), 4)
+        med_cx = round(statistics.median([e["cx"] for e in evs]), 3)
+        med_cy = round(statistics.median([e["cy"] for e in evs]), 3)
+        std_mar = statistics.pstdev(mar_vals) if len(mar_vals) > 1 else 0.0
+        activity_score = round(std_mar * 10.0 + sum(1 for e in evs if e["active"]) / max(1, len(evs)), 4)
         speaker_tracks.append({
-            "zone": zone_name,
+            "trackId": tid,
+            "zone": zone_for_x(med_cx),
             "framesSeen": len(evs),
             "activityScore": activity_score,
-            "cropX": round(statistics.median([e["cx"] for e in evs]), 3),
-            "cropY": round(statistics.median([e["cy"] for e in evs]), 3),
+            "cropX": med_cx,
+            "cropY": med_cy,
             "speakingWindows": wins,
         })
     speaker_tracks.sort(key=lambda t: t["activityScore"], reverse=True)
@@ -258,6 +323,7 @@ def main() -> int:
                 "suggestedCrop": suggested_crop,
                 "speakingWindows": speaking_windows,
                 "speakerTracks": speaker_tracks,
+                "facePath": face_path,
             }
         )
     )

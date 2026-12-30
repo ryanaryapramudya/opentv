@@ -407,6 +407,7 @@ export interface EditorTimelineState {
   audioCrossfadeSec?: number;
   lutPath?: string;
   subtitleLanguage?: string;
+  subtitleSafeZone?: 'default' | 'reels';
   lastRenderedAssetPath?: string;
 }
 

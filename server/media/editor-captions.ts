@@ -58,9 +58,17 @@ function buildKaraokeAssText(cue: Cue): string {
 
 // Keep editor colours independent of the OS theme. ASS colours are AABBGGRR
 // with inverted alpha. No user text is interpolated into FFmpeg filter syntax.
-export function editorAss(cues: Cue[], width: number, height: number, size: number, font: string) {
-  const margin = Math.round(height * 0.08);
-  const side = Math.round(width * 0.06);
+export function editorAss(
+  cues: Cue[],
+  width: number,
+  height: number,
+  size: number,
+  font: string,
+  safeZone?: 'default' | 'reels',
+) {
+  const isReels = safeZone === 'reels';
+  const margin = Math.round(height * (isReels ? 0.18 : 0.08));
+  const side = Math.round(width * (isReels ? 0.10 : 0.06));
   const box = Math.round(size * 0.15);
   const style = (
     name: SubtitleStyleKind,

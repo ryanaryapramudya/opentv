@@ -1234,6 +1234,8 @@ export const VideoEditorWorkbench: React.FC<VideoEditorWorkbenchProps> = ({ node
             timeline={timeline}
             selection={selection}
             playhead={playhead}
+            canvasId={canvas?.id ?? null}
+            editorNodeId={editorNode?.id ?? null}
             isZh={isZh}
             onChangeTimeline={handleChangeTimeline}
             onApplyStyleToAll={style => {

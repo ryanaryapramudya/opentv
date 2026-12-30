@@ -61,6 +61,8 @@ import {
   saveEditorTimelineSnapshot,
 } from '../media/editor-history.ts';
 import {
+  alignExpectedTextsToWindows,
+  buildAutoReframeKeyframes,
   detectLipActivity,
   transcribeWords,
 } from '../media/editor-ai.ts';
@@ -2850,6 +2852,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
       lutPath: z.string().min(1).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
+      subtitleSafeZone: z.enum(['default', 'reels']).optional(),
       rangeStartSec: z.number().nonnegative().optional(),
       rangeEndSec: z.number().positive().optional(),
     },
@@ -3001,6 +3004,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             ? await deps.projectStore.resolveAssetAbsolutePath(project.id, String(args.lutPath))
             : undefined,
           subtitleLanguage: args.subtitleLanguage,
+          subtitleSafeZone: args.subtitleSafeZone,
           rangeStartSec: args.rangeStartSec,
           rangeEndSec: args.rangeEndSec,
         });
@@ -3112,6 +3116,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
       lutPath: z.string().min(1).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
+      subtitleSafeZone: z.enum(['default', 'reels']).optional(),
       defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
       clips: z
         .array(
@@ -3231,6 +3236,10 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       silenceNoiseDb: z.number().min(-70).max(-10).optional(),
       minSilenceSec: z.number().min(0.05).max(5).optional(),
       silencePaddingSec: z.number().min(0).max(0.5).optional(),
+      autoJumpCut: z.boolean().optional(),
+      jumpCutThresholdDb: z.number().min(-70).max(-10).optional(),
+      jumpCutMinSilenceSec: z.number().min(0.1).max(3).optional(),
+      jumpCutPaddingSec: z.number().min(0).max(0.5).optional(),
       autoAlignAudio: z.boolean().optional(),
       fitToWindows: z
         .array(
@@ -3274,6 +3283,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       const changes = {
         syncedNodes: [] as Array<{ clipId: string; sourceNodeId: string; fromAssetPath: string; toAssetPath: string }>,
         trimmed: [] as Array<{ clipId: string; label: string; removedHeadSec: number; removedTailSec: number; trimStartSec: number; trimEndSec: number; durationSec: number }>,
+        jumpCut: [] as Array<{ clipId: string; label: string; originalDurSec: number; partsCreated: number; removedSec: number }>,
         skipped: [] as Array<{ clipId: string; label: string; reason: string }>,
         aligned: [] as Array<{ clipId: string; label: string; fromStartSec: number; toStartSec: number }>,
         fitted: [] as Array<{ clipId: string; label: string; targetStartSec: number; targetEndSec: number; sourceDurSec: number; appliedSpeed: number; resultingDurSec: number; overflowSec: number; warning?: string }>,
@@ -3373,6 +3383,99 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           updated.push(clip);
         }
         nextClips = updated;
+      }
+
+      if (args.autoJumpCut) {
+        const videoTrack = nextClips.filter((c) => c.track === 'video').sort((a, b) => a.startSec - b.startSec);
+        const otherTrack = nextClips.filter((c) => c.track !== 'video');
+        const nextVideoTrack: EditorTimelineClip[] = [];
+        const pad = Number.isFinite(args.jumpCutPaddingSec) ? Math.max(0, Math.min(0.5, args.jumpCutPaddingSec!)) : 0.08;
+        const mergeGap = Number.isFinite(args.jumpCutMinSilenceSec) ? Math.max(0.1, Math.min(3, args.jumpCutMinSilenceSec!)) : 0.35;
+        let videoCursor = 0;
+        let didAnyCut = false;
+        for (const clip of videoTrack) {
+          if (clip.kind !== 'video') {
+            nextVideoTrack.push(didAnyCut ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didAnyCut ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          if (clip.speedSegments && clip.speedSegments.length > 0) {
+            changes.skipped.push({ clipId: clip.id, label: clip.label, reason: 'manual_speed_segments_present' });
+            nextVideoTrack.push(didAnyCut ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didAnyCut ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          const absPath = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
+          const analysis = await ffmpegMedia.analyzeAudioActivity(absPath, {
+            thresholdDb: args.jumpCutThresholdDb,
+            mergeGapSec: mergeGap,
+            minSpeechSec: 0.12,
+            signal: deps.signal,
+          });
+          const sp = clip.speed !== undefined && Number.isFinite(clip.speed) ? Math.max(0.5, Math.min(2, clip.speed)) : 1;
+          const baseStart = clip.trimStartSec ?? 0;
+          const baseEnd = clip.trimEndSec ?? Math.min(analysis.sourceDurationSec || clip.durationSec * sp, baseStart + clip.durationSec * sp);
+          const rawWins = analysis.speechWindows
+            .map((w) => ({
+              start: Math.max(baseStart, w.startSec - pad),
+              end: Math.min(baseEnd, w.endSec + pad),
+            }))
+            .filter((w) => w.end - w.start >= 0.18)
+            .sort((a, b) => a.start - b.start);
+          const merged: Array<{ start: number; end: number }> = [];
+          for (const w of rawWins) {
+            const last = merged[merged.length - 1];
+            if (last && w.start <= last.end + 0.04) {
+              last.end = Math.max(last.end, w.end);
+            } else {
+              merged.push({ ...w });
+            }
+          }
+          const keptSourceDur = merged.reduce((acc, w) => acc + (w.end - w.start), 0);
+          const origSourceDur = Math.max(0, baseEnd - baseStart);
+          const removedSourceDur = origSourceDur - keptSourceDur;
+          if (merged.length === 0) {
+            changes.skipped.push({ clipId: clip.id, label: clip.label, reason: 'no_speech_detected' });
+            nextVideoTrack.push(didAnyCut ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didAnyCut ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          if (removedSourceDur < 0.35 && merged.length === 1) {
+            nextVideoTrack.push(didAnyCut ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didAnyCut ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          didAnyCut = true;
+          const startAt = videoCursor;
+          merged.forEach((seg, segIdx) => {
+            const dur = Math.max(0.18, Number(((seg.end - seg.start) / sp).toFixed(3)));
+            const isLast = segIdx === merged.length - 1;
+            nextVideoTrack.push({
+              ...clip,
+              id: segIdx === 0 ? clip.id : `${clip.id}-jc${segIdx + 1}`,
+              label: merged.length > 1 ? `${clip.label} #${segIdx + 1}` : clip.label,
+              startSec: Number(videoCursor.toFixed(3)),
+              trimStartSec: Number(seg.start.toFixed(3)),
+              trimEndSec: Number(seg.end.toFixed(3)),
+              durationSec: dur,
+              ...(isLast ? {} : { freezeEndSec: undefined }),
+              ...(segIdx === 0 ? {} : { transitionIn: 'none' }),
+              ...(analysis.sourceDurationSec > 0 ? { sourceDurationSec: analysis.sourceDurationSec } : {}),
+            });
+            videoCursor += dur;
+          });
+          changes.jumpCut.push({
+            clipId: clip.id,
+            label: clip.label,
+            originalDurSec: Number(clip.durationSec.toFixed(3)),
+            partsCreated: merged.length,
+            removedSec: Number(((origSourceDur - keptSourceDur) / sp).toFixed(3)),
+          });
+          if (startAt < 0) changes.warnings.push(`Clip "${clip.label}" jump-cut produced negative cursor.`);
+        }
+        if (didAnyCut) {
+          nextClips = [...nextVideoTrack, ...otherTrack];
+        }
       }
 
       if (Array.isArray(args.fitToWindows) && args.fitToWindows.length > 0) {
@@ -3490,6 +3593,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.audioCrossfadeSec !== undefined ? { audioCrossfadeSec: args.audioCrossfadeSec } : {}),
         ...(args.lutPath !== undefined ? { lutPath: args.lutPath } : {}),
         ...(args.subtitleLanguage !== undefined ? { subtitleLanguage: args.subtitleLanguage } : {}),
+        ...(args.subtitleSafeZone !== undefined ? { subtitleSafeZone: args.subtitleSafeZone } : {}),
         ...(args.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.defaultSubtitleStyle } : {}),
         clips: nextClips,
         subtitles: args.subtitles ? (args.subtitles as EditorSubtitleItem[]) : baseTimeline.subtitles,
@@ -3705,6 +3809,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       vadFilter: z.boolean().optional(),
       offsetSec: z.number().nonnegative().optional(),
       style: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
+      maxWordsPerCue: z.number().int().min(1).max(12).optional(),
     },
     handler: async (args, deps) => {
       const absPath = await deps.projectStore.resolveAssetAbsolutePath(
@@ -3717,6 +3822,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         vadFilter: args.vadFilter,
         offsetSec: args.offsetSec,
         style: args.style,
+        maxWordsPerCue: args.maxWordsPerCue,
         signal: deps.signal,
       });
       return { ...res };
@@ -3849,6 +3955,51 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             zone: undefined,
           }));
 
+      const voices = args.voiceAssets as Array<{
+        path: string;
+        expectedText?: string;
+        minSpeed?: number;
+        maxSpeed?: number;
+      }>;
+      const hasExpectedText = voices.some((v) => Boolean(v.expectedText?.trim()));
+      const shouldRunVideoWhisper = args.useWhisper === true || (hasExpectedText && args.useWhisper !== false);
+      let videoTranscript: Awaited<ReturnType<typeof transcribeWords>> | null = null;
+      if (shouldRunVideoWhisper && hasExpectedText) {
+        try {
+          videoTranscript = await transcribeWords(absVideo, {
+            language: args.language,
+            modelSize: 'tiny',
+            signal: deps.signal,
+          });
+        } catch {
+          videoTranscript = null;
+        }
+      }
+      const dpMatches =
+        videoTranscript && videoTranscript.segments.length > 0 && hasExpectedText
+          ? alignExpectedTextsToWindows(
+              voices.map((v) => v.expectedText?.trim() ?? ''),
+              videoTranscript.segments,
+            )
+          : null;
+      const usedDpSegments = new Set<number>();
+      if (dpMatches) {
+        for (const m of dpMatches) {
+          if (m.windowIndex !== null) usedDpSegments.add(m.windowIndex);
+        }
+      }
+      const usedFallbackWindows = new Set<number>();
+      if (dpMatches && videoTranscript) {
+        for (let wi = 0; wi < windows.length; wi++) {
+          const w = windows[wi]!;
+          const overlapsDp = [...usedDpSegments].some((si) => {
+            const seg = videoTranscript!.segments[si]!;
+            return Math.min(w.endSec, seg.endSec) > Math.max(w.startSec, seg.startSec);
+          });
+          if (overlapsDp) usedFallbackWindows.add(wi);
+        }
+      }
+
       const matches: Array<{
         index: number;
         voicePath: string;
@@ -3856,6 +4007,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         sourceTrimEndSec: number;
         sourceDurSec: number;
         matchedWindow: { startSec: number; endSec: number; source: string; zone?: string } | null;
+        matchMethod: 'transcript_dp' | 'lip_order' | 'rms_order' | 'sequential_fallback';
+        similarityScore?: number;
         recommendedStartSec: number;
         recommendedSpeed: number;
         resultingDurSec: number;
@@ -3867,12 +4020,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       }> = [];
 
       let fallbackCursor = 0;
-      const voices = args.voiceAssets as Array<{
-        path: string;
-        expectedText?: string;
-        minSpeed?: number;
-        maxSpeed?: number;
-      }>;
+      let dpMatchedCount = 0;
       for (let i = 0; i < voices.length; i++) {
         const v = voices[i]!;
         const absVoice = await deps.projectStore.resolveAssetAbsolutePath(projectId, v.path);
@@ -3893,7 +4041,39 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             transcript = undefined;
           }
         }
-        const win = windows[i] ?? null;
+        const dpHit = dpMatches?.[i];
+        const dpSeg = dpHit && dpHit.windowIndex !== null && videoTranscript
+          ? videoTranscript.segments[dpHit.windowIndex]
+          : undefined;
+        let win: (typeof windows)[number] | null = null;
+        let matchMethod: 'transcript_dp' | 'lip_order' | 'rms_order' | 'sequential_fallback' = 'sequential_fallback';
+        let similarityScore: number | undefined;
+
+        if (dpSeg && dpHit) {
+          dpMatchedCount += 1;
+          matchMethod = 'transcript_dp';
+          similarityScore = dpHit.score;
+          const overlapLip = lipResult?.speakingWindows.find(
+            (lw) => Math.min(lw.endSec, dpSeg.endSec) > Math.max(lw.startSec, dpSeg.startSec),
+          );
+          win = {
+            startSec: dpSeg.startSec,
+            endSec: dpSeg.endSec,
+            cropX: overlapLip?.cropX ?? lipResult?.suggestedCrop?.cropX ?? 0.5,
+            cropY: overlapLip?.cropY ?? lipResult?.suggestedCrop?.cropY ?? 0.45,
+            source: 'lips',
+            zone: overlapLip?.zone,
+          };
+          transcript = transcript ?? dpSeg.text;
+        } else {
+          const nextIdx = windows.findIndex((_, wi) => !usedFallbackWindows.has(wi));
+          if (nextIdx >= 0) {
+            usedFallbackWindows.add(nextIdx);
+            win = windows[nextIdx]!;
+            matchMethod = win.source === 'lips' ? 'lip_order' : 'rms_order';
+          }
+        }
+
         const warnings: string[] = [];
         let startSec = fallbackCursor;
         let speed = 1;
@@ -3910,16 +4090,27 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           const ideal = srcDur / winDur;
           speed = Number(Math.max(minSp, Math.min(maxSp, ideal)).toFixed(3));
           const resulting = srcDur / speed;
-          if (Math.abs(resulting - winDur) <= 0.25 && win.source === 'lips') {
-            confidence = 'high';
-          } else if (Math.abs(resulting - winDur) <= 0.6) {
-            confidence = 'medium';
+          if (matchMethod === 'transcript_dp') {
+            if ((similarityScore ?? 0) >= 0.65 && Math.abs(resulting - winDur) <= 0.35) {
+              confidence = 'high';
+            } else if ((similarityScore ?? 0) >= 0.4 || Math.abs(resulting - winDur) <= 0.6) {
+              confidence = 'medium';
+            } else {
+              confidence = 'low';
+              warnings.push(`Transcript DP match score ${(similarityScore ?? 0).toFixed(2)}, window ${winDur.toFixed(2)}s vs ${resulting.toFixed(2)}s.`);
+            }
           } else {
-            confidence = 'low';
-            warnings.push(`Window ${winDur.toFixed(2)}s vs fitted stem ${resulting.toFixed(2)}s (ideal ${ideal.toFixed(2)}x).`);
-          }
-          if (win.source === 'audio_rms') {
-            warnings.push('Matched via RMS audio energy (face not prominent); verify lip timing by ear.');
+            if (Math.abs(resulting - winDur) <= 0.25 && win.source === 'lips') {
+              confidence = 'high';
+            } else if (Math.abs(resulting - winDur) <= 0.6) {
+              confidence = 'medium';
+            } else {
+              confidence = 'low';
+              warnings.push(`Window ${winDur.toFixed(2)}s vs fitted stem ${resulting.toFixed(2)}s (ideal ${ideal.toFixed(2)}x).`);
+            }
+            if (win.source === 'audio_rms') {
+              warnings.push('Matched via RMS audio energy (face not prominent); verify lip timing by ear.');
+            }
           }
         } else {
           warnings.push('No spare speaking window found; placed sequentially after previous stem.');
@@ -3932,7 +4123,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           sourceTrimStartSec: trimStart,
           sourceTrimEndSec: trimEnd,
           sourceDurSec: Number(srcDur.toFixed(3)),
-          matchedWindow: win ? { startSec: win.startSec, endSec: win.endSec, source: win.source, ...(win.zone ? { zone: win.zone } : {}) } : null,
+          matchedWindow: win
+            ? {
+                startSec: win.startSec,
+                endSec: win.endSec,
+                source: matchMethod === 'transcript_dp' ? 'transcript_dp' : win.source,
+                ...(win.zone ? { zone: win.zone } : {}),
+              }
+            : null,
+          matchMethod,
+          ...(similarityScore !== undefined ? { similarityScore } : {}),
           recommendedStartSec: Number(startSec.toFixed(3)),
           recommendedSpeed: speed,
           resultingDurSec: resultingDur,
@@ -3944,13 +4144,402 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         });
       }
 
+      const sourceMode =
+        dpMatchedCount > 0
+          ? usingLipWindows
+            ? 'transcript_dp+mediapipe_lips'
+            : 'transcript_dp+audio_rms'
+          : usingLipWindows
+            ? 'mediapipe_lips_multi_speaker'
+            : 'audio_rms_fallback';
+
       return {
         videoAssetPath: args.videoAssetPath,
-        sourceMode: usingLipWindows ? 'mediapipe_lips_multi_speaker' : 'audio_rms_fallback',
+        sourceMode,
         faceDetectedRatio: lipResult?.faceDetectedRatio ?? 0,
         speakerTracksCount: lipResult?.speakerTracks?.length ?? 0,
+        videoTranscriptSegments: videoTranscript?.segments.length ?? 0,
+        dpMatchedCount,
         windowsDetected: windows.length,
         matches,
+      };
+    },
+  },
+  {
+    name: 'opentv_editor_auto_edit',
+    title: 'One-Command Closed-Loop Auto-Edit',
+    description:
+      'Run the full non-destructive auto-edit pipeline in one step: syncFromNodes, autoTrimSilence, optional autoJumpCut, fitToWindows, autoAlignAudio, optional MP4 render, automated QA check, and 1-shot loudnorm remediation if loudness/peak misses targets.',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+      syncFromNodes: z.boolean().optional(),
+      autoTrimSilence: z.boolean().optional(),
+      autoJumpCut: z.boolean().optional(),
+      autoAlignAudio: z.boolean().optional(),
+      fitToWindows: z
+        .array(
+          z.object({
+            clipId: z.string().min(1),
+            startSec: z.number().nonnegative(),
+            endSec: z.number().positive(),
+            minSpeed: z.number().min(0.5).max(1.5).optional(),
+            maxSpeed: z.number().min(0.8).max(2.0).optional(),
+          }),
+        )
+        .optional(),
+      renderOutput: z.boolean().optional(),
+      rangeStartSec: z.number().nonnegative().optional(),
+      rangeEndSec: z.number().positive().optional(),
+      outputFilename: z.string().optional(),
+      dryRun: z.boolean().optional(),
+      targetLufsMin: z.number().min(-40).max(-5).optional(),
+      maxTruePeakDbtp: z.number().min(-6).max(3).optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const updateTool = OPENTV_MCP_TOOLS.find((t) => t.name === 'opentv_editor_update_timeline');
+      if (!updateTool) throw new Error('Internal error: opentv_editor_update_timeline missing.');
+      const updateRes = (await updateTool.handler(
+        {
+          projectId,
+          canvasId: args.canvasId,
+          nodeId: args.nodeId,
+          syncFromNodes: args.syncFromNodes !== false,
+          autoTrimSilence: args.autoTrimSilence !== false,
+          autoJumpCut: args.autoJumpCut === true,
+          fitToWindows: args.fitToWindows,
+          autoAlignAudio: args.autoAlignAudio !== false,
+          dryRun: args.dryRun === true,
+        },
+        deps,
+      )) as {
+        dryRun: boolean;
+        canvasId: string;
+        canvasRevision: string;
+        nodeId: string;
+        changes: Record<string, unknown>;
+        timeline: EditorTimelineState;
+      };
+
+      if (args.dryRun || !args.renderOutput) {
+        return { ...updateRes, rendered: false };
+      }
+
+      const project = await deps.projectStore.getProject(projectId);
+      let timeline = updateRes.timeline;
+      const resolveDims = (t: EditorTimelineState) => {
+        const hi = t.resolution === '1080p';
+        switch (t.aspectRatio) {
+          case '16:9':
+            return hi ? { width: 1920, height: 1080 } : { width: 1280, height: 720 };
+          case '1:1':
+            return hi ? { width: 1080, height: 1080 } : { width: 720, height: 720 };
+          case '4:3':
+            return hi ? { width: 1440, height: 1080 } : { width: 960, height: 720 };
+          default:
+            return hi ? { width: 1080, height: 1920 } : { width: 720, height: 1280 };
+        }
+      };
+      const rawName = args.outputFilename
+        ? sanitizeFilename(String(args.outputFilename))
+        : `auto-edit-${randomUUID().slice(0, 6)}.mp4`;
+      const filename = rawName.toLowerCase().endsWith('.mp4') ? rawName : `${rawName}.mp4`;
+      const relativePath = `assets/videos/${filename}`;
+      const absOut = path.join(project.rootDir, relativePath);
+      await mkdir(path.dirname(absOut), { recursive: true });
+
+      const renderOnce = async (tl: EditorTimelineState) => {
+        const dims = resolveDims(tl);
+        const videoClips = tl.clips.filter((c) => c.track === 'video').sort((a, b) => a.startSec - b.startSec);
+        if (videoClips.length === 0) throw new Error('Cannot render: timeline has no video clips.');
+        const audioClips = tl.clips.filter((c) => c.track !== 'video');
+        const resolvedClips = await Promise.all(
+          videoClips.map(async (c) => ({
+            path: await deps.projectStore.resolveAssetAbsolutePath(c.sourceProjectId || projectId, c.assetPath),
+            trimStartSec: c.trimStartSec,
+            trimEndSec: c.trimEndSec,
+            durationSec: c.durationSec,
+            speed: c.speed,
+            speedSegments: c.speedSegments,
+            preservePitch: c.preservePitch,
+            zoom: c.zoom,
+            zoomEnd: c.zoomEnd,
+            zoomEasing: c.zoomEasing,
+            zoomKeyframes: c.zoomKeyframes,
+            cropX: c.cropX,
+            cropY: c.cropY,
+            freezeEndSec: c.freezeEndSec,
+            highpassHz: c.highpassHz,
+            denoise: c.denoise,
+            vocalEq: c.vocalEq,
+            muteRanges: c.muteRanges,
+            volume: c.volume,
+            muted: c.muted,
+            brightness: c.brightness,
+            contrast: c.contrast,
+            saturation: c.saturation,
+            filterPreset: c.filterPreset,
+            transitionIn: c.transitionIn,
+            transitionDurationSec: c.transitionDurationSec,
+          })),
+        );
+        const resolvedAudio = await Promise.all(
+          audioClips.map(async (c) => ({
+            path: await deps.projectStore.resolveAssetAbsolutePath(c.sourceProjectId || projectId, c.assetPath),
+            role: (c.track === 'audio-bgm' ? 'bgm' : c.track === 'audio-sfx' ? 'sfx' : 'voiceover') as 'voiceover' | 'bgm' | 'sfx',
+            startSec: c.startSec,
+            trimStartSec: c.trimStartSec,
+            trimEndSec: c.trimEndSec,
+            durationSec: c.durationSec,
+            speed: c.speed,
+            preservePitch: c.preservePitch,
+            fadeInSec: c.fadeInSec,
+            fadeOutSec: c.fadeOutSec,
+            highpassHz: c.highpassHz,
+            denoise: c.denoise,
+            vocalEq: c.vocalEq,
+            muteRanges: c.muteRanges,
+            volume: c.muted ? 0 : c.volume,
+            volumeKeyframes: c.volumeKeyframes,
+          })),
+        );
+        const resolvedOverlays = tl.overlays
+          ? await Promise.all(
+              tl.overlays.map(async (ov) => ({
+                path: await deps.projectStore.resolveAssetAbsolutePath(ov.sourceProjectId || projectId, ov.assetPath),
+                startSec: ov.startSec,
+                durationSec: ov.durationSec,
+                x: ov.x,
+                y: ov.y,
+                scale: ov.scale,
+                opacity: ov.opacity,
+                fadeInSec: ov.fadeInSec,
+                fadeOutSec: ov.fadeOutSec,
+                slideFrom: ov.slideFrom,
+              })),
+            )
+          : [];
+        return ffmpegMedia.stitchClips({
+          signal: deps.signal,
+          clips: resolvedClips,
+          audioTracks: resolvedAudio,
+          overlays: resolvedOverlays,
+          outputPath: absOut,
+          width: dims.width,
+          height: dims.height,
+          fps: tl.fps,
+          subtitles: tl.burnSubtitles !== false ? tl.subtitles : undefined,
+          keepClipAudio: tl.keepClipAudio !== false,
+          duckBgm: tl.duckBgm,
+          duckOptions: tl.duckOptions,
+          loudnorm: tl.loudnorm,
+          autoColorMatch: tl.autoColorMatch,
+          audioCrossfadeSec: tl.audioCrossfadeSec,
+          lutPath: tl.lutPath
+            ? await deps.projectStore.resolveAssetAbsolutePath(projectId, tl.lutPath)
+            : undefined,
+          subtitleLanguage: tl.subtitleLanguage,
+          subtitleSafeZone: tl.subtitleSafeZone,
+          rangeStartSec: args.rangeStartSec,
+          rangeEndSec: args.rangeEndSec,
+        });
+      };
+
+      let stitch = await renderOnce(timeline);
+      let qa = await runEditorQaCheck(absOut, { timeline, signal: deps.signal });
+      const targetLufsMin = args.targetLufsMin ?? -17.5;
+      const maxTruePeakDbtp = args.maxTruePeakDbtp ?? -1.0;
+      let remediation: {
+        enabledLoudnorm: boolean;
+        reason: string;
+        previousLufs: number | null;
+        previousTruePeakDbtp: number | null;
+      } | null = null;
+
+      const needsLoudnorm =
+        qa.hasAudio &&
+        !timeline.loudnorm &&
+        ((qa.integratedLufs !== null && qa.integratedLufs < targetLufsMin) ||
+          (qa.truePeakDbtp !== null && qa.truePeakDbtp > maxTruePeakDbtp));
+
+      if (needsLoudnorm) {
+        remediation = {
+          enabledLoudnorm: true,
+          reason: `LUFS ${qa.integratedLufs ?? 'n/a'} < ${targetLufsMin} or peak ${qa.truePeakDbtp ?? 'n/a'} > ${maxTruePeakDbtp}`,
+          previousLufs: qa.integratedLufs,
+          previousTruePeakDbtp: qa.truePeakDbtp,
+        };
+        await saveEditorTimelineSnapshot(project.rootDir, updateRes.nodeId, timeline, 'auto_edit_remediation');
+        timeline = { ...timeline, loudnorm: true };
+        const { canvas, meta: updatedNode } = await deps.projectStore.mutateCanvas<CanvasNode>(
+          projectId,
+          updateRes.canvasId,
+          async (current) => {
+            const idx = current.nodes.findIndex((n) => n.id === updateRes.nodeId);
+            if (idx < 0) throw new Error(`Editor node not found: ${updateRes.nodeId}`);
+            const existing = current.nodes[idx]!;
+            const nextNode: CanvasNode = {
+              ...existing,
+              data: { ...existing.data, editorTimeline: timeline },
+            };
+            const nodes = [...current.nodes];
+            nodes[idx] = nextNode;
+            return { patch: { nodes }, meta: nextNode };
+          },
+        );
+        reportCanvasCommit(deps, canvas, updatedNode);
+        stitch = await renderOnce(timeline);
+        qa = await runEditorQaCheck(absOut, { timeline, signal: deps.signal });
+      }
+
+      const asset = await deps.projectStore.registerExistingAsset(projectId, relativePath, {
+        kind: 'video',
+        category: 'final',
+        role: 'final',
+        canvasId: updateRes.canvasId,
+        source: 'generated',
+        width: stitch.width,
+        height: stitch.height,
+        durationSec: stitch.durationSec,
+      });
+      emitEvent({
+        type: 'assets:updated',
+        projectId,
+        canvasId: updateRes.canvasId,
+        payload: { asset },
+      });
+
+      return {
+        dryRun: false,
+        rendered: true,
+        canvasId: updateRes.canvasId,
+        nodeId: updateRes.nodeId,
+        changes: updateRes.changes,
+        remediation,
+        asset,
+        stitch,
+        qa,
+        timeline,
+      };
+    },
+  },
+  {
+    name: 'opentv_editor_detect_beats',
+    title: 'Detect Audio Beat Grid / BPM',
+    description:
+      'Analyze an audio or video asset locally via FFmpeg PCM onset flux and autocorrelation to estimate BPM, confidence, and beat timestamps for beat-synced editing.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      assetPath: z.string().min(1),
+      minBpm: z.number().min(40).max(120).optional(),
+      maxBpm: z.number().min(60).max(220).optional(),
+    },
+    handler: async (args, deps) => {
+      const absPath = await deps.projectStore.resolveAssetAbsolutePath(
+        String(args.projectId),
+        String(args.assetPath),
+      );
+      const result = await ffmpegMedia.analyzeBeatGrid(absPath, {
+        minBpm: args.minBpm,
+        maxBpm: args.maxBpm,
+        signal: deps.signal,
+      });
+      return { ...result };
+    },
+  },
+  {
+    name: 'opentv_editor_auto_reframe',
+    title: 'Auto-Reframe Clip to Follow Subject',
+    description:
+      'Run MediaPipe centroid face tracking on a video clip and generate smooth face-following zoomKeyframes (ideal for 16:9 -> 9:16 reframing). Supports dryRun.',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+      clipId: z.string().optional(),
+      targetZoom: z.number().min(1).max(3).optional(),
+      minStepSec: z.number().min(0.2).max(5).optional(),
+      sampleFps: z.number().min(1).max(10).optional(),
+      easing: z.enum(['linear', 'easeInOut', 'easeOut']).optional(),
+      dryRun: z.boolean().optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const canvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+      const targetNode = args.nodeId
+        ? canvas.nodes.find((n) => n.id === String(args.nodeId))
+        : canvas.nodes.find((n) => n.type === 'editor');
+      if (!targetNode || targetNode.type !== 'editor' || !targetNode.data.editorTimeline) {
+        throw new Error(`No saved editor timeline found on canvas "${canvas.id}".`);
+      }
+      const tl = targetNode.data.editorTimeline;
+      const clip = args.clipId
+        ? tl.clips.find((c) => c.id === String(args.clipId))
+        : tl.clips.find((c) => c.track === 'video' && c.kind === 'video');
+      if (!clip) {
+        throw new Error('Target video clip not found on timeline.');
+      }
+      const absVideo = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
+      const lips = await detectLipActivity(absVideo, {
+        sampleFps: args.sampleFps ?? 4,
+        signal: deps.signal,
+      });
+      const trimStart = clip.trimStartSec ?? 0;
+      const speed = clip.speed !== undefined && Number.isFinite(clip.speed) ? Math.max(0.5, Math.min(2, clip.speed)) : 1;
+      const trimEnd = clip.trimEndSec ?? trimStart + clip.durationSec * speed;
+      const localPoints = (lips.facePath ?? [])
+        .filter((pt) => pt.t >= trimStart && pt.t <= trimEnd)
+        .map((pt) => ({ ...pt, t: Math.max(0, Math.min(clip.durationSec, (pt.t - trimStart) / speed)) }));
+      const zoomKeyframes = buildAutoReframeKeyframes(localPoints, {
+        targetZoom: args.targetZoom ?? 1.35,
+        minStepSec: args.minStepSec ?? 0.6,
+        easing: args.easing ?? 'easeInOut',
+      });
+      if (args.dryRun || zoomKeyframes.length === 0) {
+        return {
+          dryRun: Boolean(args.dryRun),
+          canvasId: canvas.id,
+          nodeId: targetNode.id,
+          clipId: clip.id,
+          faceDetectedRatio: lips.faceDetectedRatio,
+          facePathPoints: localPoints.length,
+          zoomKeyframes,
+        };
+      }
+      const project = await deps.projectStore.getProject(projectId);
+      await saveEditorTimelineSnapshot(project.rootDir, targetNode.id, tl, 'auto_reframe');
+      const nextTimeline: EditorTimelineState = {
+        ...tl,
+        clips: tl.clips.map((c) => (c.id === clip.id ? { ...c, zoomKeyframes } : c)),
+      };
+      const { canvas: updatedCanvas, meta: updatedNode } = await deps.projectStore.mutateCanvas<CanvasNode>(
+        projectId,
+        canvas.id,
+        async (current) => {
+          const idx = current.nodes.findIndex((n) => n.id === targetNode.id);
+          if (idx < 0) throw new Error(`Editor node not found: ${targetNode.id}`);
+          const existing = current.nodes[idx]!;
+          const nextNode: CanvasNode = {
+            ...existing,
+            data: { ...existing.data, editorTimeline: nextTimeline },
+          };
+          const nodes = [...current.nodes];
+          nodes[idx] = nextNode;
+          return { patch: { nodes }, meta: nextNode };
+        },
+      );
+      reportCanvasCommit(deps, updatedCanvas, updatedNode);
+      return {
+        dryRun: false,
+        canvasId: updatedCanvas.id,
+        nodeId: updatedNode.id,
+        clipId: clip.id,
+        faceDetectedRatio: lips.faceDetectedRatio,
+        facePathPoints: localPoints.length,
+        zoomKeyframes,
       };
     },
   },
@@ -4072,6 +4661,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         autoColorMatch: t.autoColorMatch,
         audioCrossfadeSec: t.audioCrossfadeSec,
         subtitleLanguage: t.subtitleLanguage,
+        subtitleSafeZone: t.subtitleSafeZone,
         defaultSubtitleStyle: t.defaultSubtitleStyle,
         clipRules,
       };
@@ -4109,6 +4699,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         autoColorMatch: z.boolean().optional(),
         audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
         subtitleLanguage: z.string().min(2).max(16).optional(),
+        subtitleSafeZone: z.enum(['default', 'reels']).optional(),
         defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
         clipRules: z.array(z.record(z.string(), z.unknown())),
       }),
@@ -4236,6 +4827,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.preset.autoColorMatch !== undefined ? { autoColorMatch: args.preset.autoColorMatch } : {}),
         ...(args.preset.audioCrossfadeSec !== undefined ? { audioCrossfadeSec: args.preset.audioCrossfadeSec } : {}),
         ...(args.preset.subtitleLanguage !== undefined ? { subtitleLanguage: args.preset.subtitleLanguage } : {}),
+        ...(args.preset.subtitleSafeZone !== undefined ? { subtitleSafeZone: args.preset.subtitleSafeZone } : {}),
         ...(args.preset.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.preset.defaultSubtitleStyle } : {}),
         clips: [...nextClipMap.values()],
       };
@@ -4958,6 +5550,9 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_editor_generate_ambience: 'asset',
   opentv_editor_qa_check: 'asset',
   opentv_editor_auto_match: 'asset',
+  opentv_editor_auto_edit: 'canvas',
+  opentv_editor_detect_beats: 'asset',
+  opentv_editor_auto_reframe: 'canvas',
   opentv_editor_export_preset: 'canvas',
   opentv_editor_apply_preset: 'canvas',
   opentv_export_project: 'export',

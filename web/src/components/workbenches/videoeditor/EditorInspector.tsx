@@ -43,6 +43,8 @@ export interface EditorInspectorProps {
   timeline: EditorTimelineState;
   selection: EditorSelection;
   playhead: StoreApi<number>;
+  canvasId?: string | null;
+  editorNodeId?: string | null;
   isZh: boolean;
   onChangeTimeline: (next: EditorTimelineState, recordHistory?: boolean) => void;
   onApplyStyleToAll: (style: SubtitleStyleKind) => void;
@@ -93,6 +95,8 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
   timeline,
   selection,
   playhead,
+  canvasId,
+  editorNodeId,
   isZh,
   onChangeTimeline,
   onApplyStyleToAll,
@@ -100,6 +104,8 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
 }) => {
   const { editorCaptions } = useI18n();
   const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const [aiBusy, setAiBusy] = React.useState<string | null>(null);
+  const [aiStatus, setAiStatus] = React.useState<string | null>(null);
   const selectedClip =
     selection?.kind === 'clip'
       ? timeline.clips.find((c) => c.id === selection.id) ?? null
@@ -1794,10 +1800,10 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
                 step={1}
                 disabled={timeline.duckBgm !== true}
                 onPreview={(val) =>
-                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), ratio: val } }, false)
+                  onChangeTimeline({ ...timeline, duckOptions: { ...timeline.duckOptions, ratio: val } }, false)
                 }
                 onCommit={(val) =>
-                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), ratio: val } }, true)
+                  onChangeTimeline({ ...timeline, duckOptions: { ...timeline.duckOptions, ratio: val } }, true)
                 }
               />
             </div>
@@ -1814,10 +1820,10 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
                 step={50}
                 disabled={timeline.duckBgm !== true}
                 onPreview={(val) =>
-                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), releaseMs: val } }, false)
+                  onChangeTimeline({ ...timeline, duckOptions: { ...timeline.duckOptions, releaseMs: val } }, false)
                 }
                 onCommit={(val) =>
-                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), releaseMs: val } }, true)
+                  onChangeTimeline({ ...timeline, duckOptions: { ...timeline.duckOptions, releaseMs: val } }, true)
                 }
               />
             </div>
@@ -1900,6 +1906,236 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
                 ))}
               </div>
             </div>
+            <div className="otv-ve-field">
+              <span className="otv-ve-label">Subtitle safe zone</span>
+              <div className="otv-ve-pill-grid is-cols-2">
+                {(
+                  [
+                    { value: 'default', label: 'Default (8%)' },
+                    { value: 'reels', label: 'Reels / TikTok (18%)' },
+                  ] as const
+                ).map((opt) => (
+                  <Button
+                    key={opt.value}
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="otv-editor-toggle"
+                    aria-pressed={(timeline.subtitleSafeZone ?? 'default') === opt.value}
+                    onClick={() =>
+                      onChangeTimeline(
+                        { ...timeline, subtitleSafeZone: opt.value === 'default' ? undefined : opt.value },
+                        true,
+                      )
+                    }
+                  >
+                    {opt.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details className="otv-ve-disclosure" data-testid="disclosure-ai-tools">
+          <summary className="otv-ve-disclosure-summary">
+            <span className="otv-ve-disclosure-title">AI Assistant Tools</span>
+            <span className="otv-ve-disclosure-meta">
+              <span className="otv-ve-disclosure-value">{aiBusy ?? 'Ready'}</span>
+              <RiArrowRightSLine size={13} className="otv-ve-disclosure-chevron" aria-hidden="true" />
+            </span>
+          </summary>
+          <div className="otv-ve-disclosure-body">
+            <div className="otv-ve-pill-grid is-cols-2">
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!activeProjectId || Boolean(aiBusy)}
+                onClick={async () => {
+                  if (!activeProjectId) return;
+                  setAiBusy('QA...');
+                  setAiStatus(null);
+                  try {
+                    const res = await api.editorAiAction(activeProjectId, {
+                      action: 'qa_check',
+                      canvasId: canvasId ?? undefined,
+                      nodeId: editorNodeId ?? undefined,
+                    });
+                    const r = res.result as { integratedLufs?: number | null; truePeakDbtp?: number | null; blackFrames?: unknown[]; frozenFrames?: unknown[]; passed?: boolean } | undefined;
+                    setAiStatus(
+                      `QA ${r?.passed ? 'OK' : 'Warn'}: ${r?.integratedLufs ?? 'n/a'} LUFS, peak ${r?.truePeakDbtp ?? 'n/a'} dBTP, black ${r?.blackFrames?.length ?? 0}, frozen ${r?.frozenFrames?.length ?? 0}.`,
+                    );
+                  } catch (err) {
+                    setAiStatus(err instanceof Error ? err.message : 'QA failed.');
+                  } finally {
+                    setAiBusy(null);
+                  }
+                }}
+              >
+                Check QA
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!activeProjectId || Boolean(aiBusy)}
+                onClick={async () => {
+                  if (!activeProjectId) return;
+                  setAiBusy('Beats...');
+                  setAiStatus(null);
+                  try {
+                    const res = await api.editorAiAction(activeProjectId, {
+                      action: 'detect_beats',
+                      canvasId: canvasId ?? undefined,
+                      nodeId: editorNodeId ?? undefined,
+                    });
+                    const r = res.result as { bpm?: number | null; beatTimes?: number[] } | undefined;
+                    setAiStatus(r?.bpm ? `Detected ${r.bpm} BPM (${r.beatTimes?.length ?? 0} beats).` : 'No clear beat grid detected.');
+                  } catch (err) {
+                    setAiStatus(err instanceof Error ? err.message : 'Beat detection failed.');
+                  } finally {
+                    setAiBusy(null);
+                  }
+                }}
+              >
+                Detect Beats
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!activeProjectId || Boolean(aiBusy)}
+                onClick={async () => {
+                  if (!activeProjectId) return;
+                  setAiBusy('Lips...');
+                  setAiStatus(null);
+                  try {
+                    const res = await api.editorAiAction(activeProjectId, {
+                      action: 'detect_lips',
+                      canvasId: canvasId ?? undefined,
+                      nodeId: editorNodeId ?? undefined,
+                    });
+                    const r = res.result as { faceDetectedRatio?: number; speakingWindows?: unknown[]; speakerTracks?: unknown[] } | undefined;
+                    setAiStatus(
+                      `Lips: ${Math.round((r?.faceDetectedRatio ?? 0) * 100)}% face, ${r?.speakerTracks?.length ?? 0} tracks, ${r?.speakingWindows?.length ?? 0} windows.`,
+                    );
+                  } catch (err) {
+                    setAiStatus(err instanceof Error ? err.message : 'Lip detection failed.');
+                  } finally {
+                    setAiBusy(null);
+                  }
+                }}
+              >
+                Detect Lips
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!activeProjectId || Boolean(aiBusy)}
+                onClick={async () => {
+                  if (!activeProjectId) return;
+                  setAiBusy('Whisper...');
+                  setAiStatus(null);
+                  try {
+                    const res = await api.editorAiAction(activeProjectId, {
+                      action: 'transcribe_words',
+                      canvasId: canvasId ?? undefined,
+                      nodeId: editorNodeId ?? undefined,
+                      maxWordsPerCue: 4,
+                    });
+                    const items = (res.result?.subtitleItems ?? []) as EditorSubtitleItem[];
+                    if (items.length > 0) {
+                      onChangeTimeline({ ...timeline, subtitles: items, burnSubtitles: true }, true);
+                      setAiStatus(`Added ${items.length} karaoke subtitle cues.`);
+                    } else {
+                      setAiStatus('No speech transcribed.');
+                    }
+                  } catch (err) {
+                    setAiStatus(err instanceof Error ? err.message : 'Transcription failed.');
+                  } finally {
+                    setAiBusy(null);
+                  }
+                }}
+              >
+                Transcribe Karaoke
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!activeProjectId || Boolean(aiBusy)}
+                onClick={async () => {
+                  if (!activeProjectId) return;
+                  setAiBusy('Ambience...');
+                  setAiStatus(null);
+                  try {
+                    const dur = Math.max(5, Math.min(180, Math.ceil(totalSec || 30)));
+                    const res = await api.editorAiAction(activeProjectId, {
+                      action: 'generate_ambience',
+                      canvasId: canvasId ?? undefined,
+                      nodeId: editorNodeId ?? undefined,
+                      preset: 'outdoor-breeze',
+                      durationSec: dur,
+                    });
+                    if (res.asset) {
+                      const ambClip: EditorTimelineClip = {
+                        id: `amb-${Date.now()}`,
+                        label: 'Outdoor Breeze',
+                        track: 'audio-sfx',
+                        kind: 'audio',
+                        assetPath: res.asset.relativePath,
+                        startSec: 0,
+                        durationSec: res.asset.durationSec ?? dur,
+                        sourceDurationSec: res.asset.durationSec ?? dur,
+                        volume: 0.25,
+                      };
+                      onChangeTimeline({ ...timeline, clips: [...timeline.clips, ambClip] }, true);
+                      setAiStatus(`Added Outdoor Breeze (${dur}s) to SFX track.`);
+                    }
+                  } catch (err) {
+                    setAiStatus(err instanceof Error ? err.message : 'Ambience generation failed.');
+                  } finally {
+                    setAiBusy(null);
+                  }
+                }}
+              >
+                Add Breeze Ambience
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={!activeProjectId || Boolean(aiBusy)}
+                onClick={async () => {
+                  if (!activeProjectId) return;
+                  setAiBusy('Rollback...');
+                  setAiStatus(null);
+                  try {
+                    const res = await api.editorAiAction(activeProjectId, {
+                      action: 'rollback',
+                      canvasId: canvasId ?? undefined,
+                      nodeId: editorNodeId ?? undefined,
+                      restoreIndex: 0,
+                    });
+                    if (res.timeline) {
+                      onChangeTimeline(res.timeline as unknown as EditorTimelineState, true);
+                      setAiStatus('Restored latest saved timeline snapshot.');
+                    } else {
+                      setAiStatus('No saved snapshot found.');
+                    }
+                  } catch (err) {
+                    setAiStatus(err instanceof Error ? err.message : 'Rollback failed.');
+                  } finally {
+                    setAiBusy(null);
+                  }
+                }}
+              >
+                Rollback
+              </Button>
+            </div>
+            {aiStatus && <p className="otv-ve-inspector-hint">{aiStatus}</p>}
           </div>
         </details>
 

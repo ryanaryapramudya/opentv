@@ -624,6 +624,26 @@ export const api = {
     }, onSubmitted);
   },
 
+  async editorAiAction(
+    projectId: string,
+    payload: {
+      action: 'qa_check' | 'detect_lips' | 'detect_beats' | 'transcribe_words' | 'generate_ambience' | 'rollback';
+      canvasId?: string;
+      nodeId?: string;
+      assetPath?: string;
+      preset?: 'outdoor-breeze' | 'city-distant' | 'room-tone';
+      durationSec?: number;
+      language?: string;
+      maxWordsPerCue?: number;
+      restoreIndex?: number;
+    },
+  ): Promise<{ ok: boolean; action: string; assetPath?: string; asset?: AssetItem; timeline?: Record<string, unknown>; result?: Record<string, unknown>; error?: string }> {
+    return request(`/projects/${encodeURIComponent(projectId)}/editor/ai-action`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   exportJobResult<T>(job: Pick<WorkflowJob, 'id' | 'projectId'>) {
     return request<{ result?: T }>(`/jobs/${encodeURIComponent(job.id)}?projectId=${encodeURIComponent(job.projectId)}`, { cache: 'no-store' });
   },

@@ -164,6 +164,8 @@ export interface StitchOptions {
   lutPath?: string;
   /** ISO-639 language code for muxed mov_text subtitles (e.g. 'id', 'ind', 'en', 'zh'). */
   subtitleLanguage?: string;
+  /** Keep burned subtitles clear of TikTok/Reels bottom and right UI controls. */
+  subtitleSafeZone?: 'default' | 'reels';
   /** Optional partial range preview render (in seconds). */
   rangeStartSec?: number;
   rangeEndSec?: number;
@@ -565,15 +567,17 @@ function subtitleTimeline(cues: ReturnType<typeof captionCues>) {
 async function burnSubtitleVideo(
   ffmpeg: string, dir: string, input: string, output: string, srt: string,
   width: number, height: number, videoArgs: string[], signal?: AbortSignal, source?: SubtitleCue[],
+  safeZone?: 'default' | 'reels',
 ) {
+  const isReels = safeZone === 'reels';
   const filters = await runFfmpeg(ffmpeg, ['-hide_banner', '-filters'], 15_000, signal);
   const size = Math.max(14, Math.round(Math.min(width, height) * 0.055));
-  const cues = captionCues(srt, Math.max(1, Math.floor(width * 0.85 / size)), source?.filter(cue => cue.text?.trim()));
+  const cues = captionCues(srt, Math.max(1, Math.floor(width * (isReels ? 0.78 : 0.85) / size)), source?.filter(cue => cue.text?.trim()));
   const args = ['-y', '-i', input];
   const font = process.platform === 'darwin' ? 'PingFang SC' : process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC';
   const libass = /\bsubtitles\s+V->V/.test(filters);
   if (libass && cues.some(cue => cue.style)) {
-    await writeFile(path.join(dir, 'editor.ass'), editorAss(cues, width, height, size, font));
+    await writeFile(path.join(dir, 'editor.ass'), editorAss(cues, width, height, size, font, safeZone));
     args.push('-vf', 'subtitles=filename=editor.ass', '-map', '0:v:0');
   } else if (libass) {
     // SRT uses a 288-unit ASS canvas. Keep the path relative to the private
@@ -583,7 +587,8 @@ async function burnSubtitleVideo(
     await writeFile(path.join(dir, 'burn.srt'), wrapped);
     const fontSize = (size * 1.3 * 288 / height).toFixed(2);
     const outline = (size * 0.055 * 288 / height).toFixed(2);
-    const style = `FontName=${font},FontSize=${fontSize},Bold=1,Alignment=2,MarginV=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=${outline},Shadow=0`;
+    const marginV = isReels ? 52 : 20;
+    const style = `FontName=${font},FontSize=${fontSize},Bold=1,Alignment=2,MarginV=${marginV},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=${outline},Shadow=0`;
     args.push('-vf', `subtitles=filename=burn.srt:force_style='${style}'`, '-map', '0:v:0');
   } else if (process.platform === 'darwin') {
     const { frames, concat } = subtitleTimeline(cues);
@@ -592,8 +597,9 @@ async function burnSubtitleVideo(
       writeFile(path.join(dir, 'captions.txt'), concat),
     ]);
     await execFileAsync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', renderCaptions], { cwd: dir, timeout: 60_000, signal });
+    const yExpr = isReels ? 'H*0.82-h' : 'H*0.92-h';
     args.push('-f', 'concat', '-safe', '0', '-i', 'captions.txt',
-      '-filter_complex', '[0:v][1:v]overlay=x=0:y=H*0.92-h:eof_action=pass[v]', '-map', '[v]');
+      '-filter_complex', `[0:v][1:v]overlay=x=0:y=${yExpr}:eof_action=pass[v]`, '-map', '[v]');
   } else {
     throw new Error('Burning subtitles requires FFmpeg with the libass subtitles filter.');
   }
@@ -840,6 +846,101 @@ export async function analyzeAudioActivity(
     firstOnsetSec: speechWindows.length > 0 ? speechWindows[0]!.startSec : null,
     lastSpeechEndSec: speechWindows.length > 0 ? speechWindows[speechWindows.length - 1]!.endSec : null,
     speechWindows,
+  };
+}
+
+export interface BeatGridResult {
+  sourceDurationSec: number;
+  bpm: number | null;
+  confidence: number;
+  beatTimes: number[];
+}
+
+export async function analyzeBeatGrid(
+  filePath: string,
+  options: { minBpm?: number; maxBpm?: number; signal?: AbortSignal } = {},
+): Promise<BeatGridResult> {
+  options.signal?.throwIfAborted();
+  const absPath = path.resolve(filePath);
+  const probe = await probeMedia(absPath, options.signal);
+  if (!probe.hasAudio || probe.durationSec < 1) {
+    return { sourceDurationSec: Math.max(0, probe.durationSec), bpm: null, confidence: 0, beatTimes: [] };
+  }
+  const { ffmpeg } = await resolveMediaBinaries();
+  if (!ffmpeg) throw new Error('ffmpeg binary not found; set FFMPEG_PATH or install ffmpeg');
+
+  const sampleRate = 16_000;
+  const { stdout } = await execFileAsync(
+    ffmpeg,
+    ['-hide_banner', '-nostats', '-i', absPath, '-ac', '1', '-ar', String(sampleRate), '-f', 's16le', '-'],
+    { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 60_000, signal: options.signal },
+  );
+  const buf = stdout as unknown as Buffer;
+  const hopSec = 0.02; // 50 Hz onset envelope
+  const hopSamples = Math.round(sampleRate * hopSec);
+  const totalSamples = Math.floor(buf.length / 2);
+  const energies: number[] = [];
+  for (let s = 0; s < totalSamples; s += hopSamples) {
+    const end = Math.min(totalSamples, s + hopSamples);
+    let sumSq = 0;
+    for (let i = s; i < end; i++) {
+      const v = buf.readInt16LE(i * 2) / 32768;
+      sumSq += v * v;
+    }
+    energies.push(Math.sqrt(sumSq / Math.max(1, end - s)));
+  }
+  // Half-wave rectified onset flux
+  const flux = energies.map((e, i) => (i === 0 ? 0 : Math.max(0, e - energies[i - 1]!)));
+  const maxFlux = Math.max(1e-6, ...flux);
+  const norm = flux.map((v) => v / maxFlux);
+
+  // Autocorrelation BPM estimator (60..180 BPM)
+  const minBpm = Math.max(40, Math.min(120, options.minBpm ?? 65));
+  const maxBpm = Math.max(minBpm + 10, Math.min(220, options.maxBpm ?? 180));
+  const minLag = Math.max(2, Math.floor(60 / (maxBpm * hopSec)));
+  const maxLag = Math.min(Math.floor(norm.length / 2), Math.ceil(60 / (minBpm * hopSec)));
+  if (maxLag <= minLag) {
+    return { sourceDurationSec: Number(probe.durationSec.toFixed(3)), bpm: null, confidence: 0, beatTimes: [] };
+  }
+
+  let bestLag = minLag;
+  let bestCorr = 0;
+  let avgCorr = 0;
+  let lagCount = 0;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let acc = 0;
+    const len = norm.length - lag;
+    for (let i = 0; i < len; i++) acc += norm[i]! * norm[i + lag]!;
+    const score = acc / Math.max(1, len);
+    avgCorr += score;
+    lagCount += 1;
+    if (score > bestCorr) {
+      bestCorr = score;
+      bestLag = lag;
+    }
+  }
+  avgCorr /= Math.max(1, lagCount);
+  const bpm = Number((60 / (bestLag * hopSec)).toFixed(1));
+  const confidence = Number(Math.max(0, Math.min(1, avgCorr > 1e-6 ? (bestCorr / avgCorr - 1) / 3 : 0)).toFixed(3));
+
+  // Pick onset peaks spaced near beat period
+  const minPeakGap = Math.max(1, Math.round(bestLag * 0.65));
+  const meanFlux = norm.reduce((a, b) => a + b, 0) / Math.max(1, norm.length);
+  const peakThresh = Math.max(0.18, meanFlux * 2.2);
+  const beatTimes: number[] = [];
+  let lastIdx = -minPeakGap;
+  for (let i = 1; i < norm.length - 1; i++) {
+    if (i - lastIdx < minPeakGap) continue;
+    if (norm[i]! >= peakThresh && norm[i]! >= norm[i - 1]! && norm[i]! >= norm[i + 1]!) {
+      beatTimes.push(Number((i * hopSec).toFixed(3)));
+      lastIdx = i;
+    }
+  }
+  return {
+    sourceDurationSec: Number(probe.durationSec.toFixed(3)),
+    bpm,
+    confidence,
+    beatTimes,
   };
 }
 
@@ -1919,12 +2020,14 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         prevVideo = outLabel;
       }
 
+      const hasBurnAfter = Boolean(resolvedSrt && options.burnSubtitles);
+      const hasRangeAfter = options.rangeStartSec !== undefined || options.rangeEndSec !== undefined;
       const ovPath = path.join(tempDir, 'overlaid.mp4');
       ovArgs.push(
         '-filter_complex', ovFilters.join(';'),
         '-map', `[${prevVideo}]`,
         '-map', '0:a?',
-        ...videoArgs,
+        ...(hasBurnAfter || hasRangeAfter ? intermediateArgs : videoArgs),
         '-pix_fmt', 'yuv420p',
         '-c:a', 'copy',
         '-movflags', '+faststart',
@@ -1944,8 +2047,20 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       }
       const subPath = path.join(tempDir, 'subtitled.mp4');
       if (options.burnSubtitles) {
-        await burnSubtitleVideo(ffmpeg, tempDir, currentVideoPath, subPath, resolvedSrt, width, height, videoArgs,
-          options.signal, options.subtitlesSrt?.trim() ? undefined : options.subtitles);
+        const hasRangeAfter = options.rangeStartSec !== undefined || options.rangeEndSec !== undefined;
+        await burnSubtitleVideo(
+          ffmpeg,
+          tempDir,
+          currentVideoPath,
+          subPath,
+          resolvedSrt,
+          width,
+          height,
+          hasRangeAfter ? intermediateArgs : videoArgs,
+          options.signal,
+          options.subtitlesSrt?.trim() ? undefined : options.subtitles,
+          options.subtitleSafeZone,
+        );
         currentVideoPath = subPath;
       } else {
   try {
@@ -2739,6 +2854,7 @@ export const ffmpegMedia = {
   computeEffectiveClipDuration,
   detectAudioActiveRange,
   analyzeAudioActivity,
+  analyzeBeatGrid,
   generateAmbienceAudio,
   buildSrtFromCues,
   buildSrtFromShots,

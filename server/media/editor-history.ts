@@ -26,6 +26,7 @@ export async function readEditorTimelineSnapshots(
     const parsed = JSON.parse(await readFile(file, 'utf8'));
     return Array.isArray(parsed) ? (parsed as EditorTimelineSnapshot[]) : [];
   } catch {
+    // fail-open: corrupt snapshot file is treated as empty history
     return [];
   }
 }

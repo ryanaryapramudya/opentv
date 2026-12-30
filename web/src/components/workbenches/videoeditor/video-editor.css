@@ -486,6 +486,12 @@
   z-index: 4;
 }
 
+.otv-ve-subtitle-overlay.is-reels {
+  left: 10%;
+  right: 10%;
+  bottom: 18%;
+}
+
 .otv-ve-subtitle-cue {
   max-width: 100%;
   padding: var(--od-space-2) var(--od-space-4);
