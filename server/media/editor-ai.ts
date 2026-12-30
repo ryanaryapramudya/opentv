@@ -11,10 +11,20 @@ const execFileAsync = promisify(execFile);
 export interface LipSpeakingWindow {
   startSec: number;
   endSec: number;
+  zone?: string;
   avgMar: number;
   peakMar: number;
   cropX: number;
   cropY: number;
+}
+
+export interface LipSpeakerTrack {
+  zone: string;
+  framesSeen: number;
+  activityScore: number;
+  cropX: number;
+  cropY: number;
+  speakingWindows: LipSpeakingWindow[];
 }
 
 export interface LipActivityResult {
@@ -24,6 +34,7 @@ export interface LipActivityResult {
   faceDetectedRatio: number;
   suggestedCrop: { cropX: number; cropY: number } | null;
   speakingWindows: LipSpeakingWindow[];
+  speakerTracks?: LipSpeakerTrack[];
 }
 
 export interface TranscriptSegmentResult {

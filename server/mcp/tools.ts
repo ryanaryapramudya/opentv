@@ -54,6 +54,9 @@ import { studioPreview } from './preview.ts';
 import { extractFrameTool, type ExtractFrameArgs } from '../projects/extract-frame.ts';
 import { emitEvent, eventBus } from '../events.ts';
 import {
+  runEditorQaCheck,
+} from '../media/editor-qa.ts';
+import {
   readEditorTimelineSnapshots,
   saveEditorTimelineSnapshot,
 } from '../media/editor-history.ts';
@@ -3720,6 +3723,238 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: 'opentv_editor_qa_check',
+    title: 'QA Check Rendered Video',
+    description:
+      'Run automated post-render QA on an MP4: blackdetect, freezedetect, ebur128 loudness & true-peak clipping check, duration mismatch check, optional timeline VO overlap detection, and optional 4x3 contact sheet PNG.',
+    inputShape: {
+      projectId: z.string().min(1),
+      videoAssetPath: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+      generateContactSheet: z.boolean().optional(),
+      blackMinSec: z.number().min(0.05).max(5).optional(),
+      freezeMinSec: z.number().min(0.2).max(10).optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const project = await deps.projectStore.getProject(projectId);
+      const absVideo = await deps.projectStore.resolveAssetAbsolutePath(
+        projectId,
+        String(args.videoAssetPath),
+      );
+      let timeline: EditorTimelineState | undefined;
+      if (args.canvasId || args.nodeId) {
+        try {
+          const canvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+          const edNode = args.nodeId
+            ? canvas.nodes.find((n) => n.id === String(args.nodeId))
+            : canvas.nodes.find((n) => n.type === 'editor');
+          timeline = edNode?.data.editorTimeline;
+        } catch {
+          // Optional timeline check
+        }
+      }
+      let contactSheetRel: string | undefined;
+      let contactSheetAbs: string | undefined;
+      if (args.generateContactSheet) {
+        contactSheetRel = `assets/images/qa-contact-${randomUUID().slice(0, 6)}.png`;
+        contactSheetAbs = path.join(project.rootDir, contactSheetRel);
+      }
+      const qa = await runEditorQaCheck(absVideo, {
+        timeline,
+        contactSheetOutputPath: contactSheetAbs,
+        blackMinSec: args.blackMinSec,
+        freezeMinSec: args.freezeMinSec,
+        signal: deps.signal,
+      });
+      let contactSheetAsset: AssetItem | undefined;
+      if (contactSheetRel && qa.contactSheetPath) {
+        contactSheetAsset = await deps.projectStore.registerExistingAsset(projectId, contactSheetRel, {
+          kind: 'image',
+          category: 'other',
+          canvasId: args.canvasId,
+          source: 'generated',
+        });
+        emitEvent({
+          type: 'assets:updated',
+          projectId,
+          canvasId: args.canvasId,
+          payload: { asset: contactSheetAsset },
+        });
+      }
+      return {
+        ...qa,
+        ...(contactSheetAsset ? { contactSheetAsset } : {}),
+      };
+    },
+  },
+  {
+    name: 'opentv_editor_auto_match',
+    title: 'Auto-Match Voice Stems to Video Windows',
+    description:
+      'Analyze a video clip (multi-speaker lip activity with audio energy fallback) and a list of voice stems (silence-trimmed onset + optional Whisper) to propose startSec, Keep-Pitch speed, cropX/cropY, and confidence scores.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      videoAssetPath: z.string().min(1),
+      voiceAssets: z.array(
+        z.object({
+          path: z.string().min(1),
+          expectedText: z.string().optional(),
+          minSpeed: z.number().min(0.5).max(1.5).optional(),
+          maxSpeed: z.number().min(0.8).max(2.0).optional(),
+        }),
+      ).min(1),
+      useLips: z.boolean().optional(),
+      useWhisper: z.boolean().optional(),
+      language: z.string().min(2).max(10).optional(),
+      sampleFps: z.number().min(1).max(10).optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const absVideo = await deps.projectStore.resolveAssetAbsolutePath(
+        projectId,
+        String(args.videoAssetPath),
+      );
+      const useLips = args.useLips !== false;
+      let lipResult: Awaited<ReturnType<typeof detectLipActivity>> | null = null;
+      if (useLips) {
+        try {
+          lipResult = await detectLipActivity(absVideo, {
+            sampleFps: args.sampleFps ?? 4,
+            signal: deps.signal,
+          });
+        } catch {
+          lipResult = null;
+        }
+      }
+      const audioActivity = await ffmpegMedia.analyzeAudioActivity(absVideo, { signal: deps.signal });
+      const usingLipWindows = Boolean(lipResult && lipResult.speakingWindows.length > 0 && lipResult.faceDetectedRatio >= 0.15);
+      const windows = usingLipWindows
+        ? lipResult!.speakingWindows.map((w) => ({
+            startSec: w.startSec,
+            endSec: w.endSec,
+            cropX: w.cropX,
+            cropY: w.cropY,
+            source: 'lips' as const,
+            zone: w.zone,
+          }))
+        : audioActivity.speechWindows.map((w) => ({
+            startSec: w.startSec,
+            endSec: w.endSec,
+            cropX: lipResult?.suggestedCrop?.cropX ?? 0.5,
+            cropY: lipResult?.suggestedCrop?.cropY ?? 0.45,
+            source: 'audio_rms' as const,
+            zone: undefined,
+          }));
+
+      const matches: Array<{
+        index: number;
+        voicePath: string;
+        sourceTrimStartSec: number;
+        sourceTrimEndSec: number;
+        sourceDurSec: number;
+        matchedWindow: { startSec: number; endSec: number; source: string; zone?: string } | null;
+        recommendedStartSec: number;
+        recommendedSpeed: number;
+        resultingDurSec: number;
+        cropX: number;
+        cropY: number;
+        confidence: 'high' | 'medium' | 'low';
+        transcript?: string;
+        warnings: string[];
+      }> = [];
+
+      let fallbackCursor = 0;
+      const voices = args.voiceAssets as Array<{
+        path: string;
+        expectedText?: string;
+        minSpeed?: number;
+        maxSpeed?: number;
+      }>;
+      for (let i = 0; i < voices.length; i++) {
+        const v = voices[i]!;
+        const absVoice = await deps.projectStore.resolveAssetAbsolutePath(projectId, v.path);
+        const active = await ffmpegMedia.detectAudioActiveRange(absVoice, { signal: deps.signal });
+        const trimStart = active.startSec;
+        const trimEnd = active.endSec;
+        const srcDur = Math.max(0.2, trimEnd - trimStart);
+        let transcript: string | undefined;
+        if (args.useWhisper) {
+          try {
+            const tr = await transcribeWords(absVoice, {
+              language: args.language,
+              modelSize: 'tiny',
+              signal: deps.signal,
+            });
+            transcript = tr.text;
+          } catch {
+            transcript = undefined;
+          }
+        }
+        const win = windows[i] ?? null;
+        const warnings: string[] = [];
+        let startSec = fallbackCursor;
+        let speed = 1;
+        let confidence: 'high' | 'medium' | 'low' = 'low';
+        let cropX = lipResult?.suggestedCrop?.cropX ?? 0.5;
+        let cropY = lipResult?.suggestedCrop?.cropY ?? 0.45;
+        if (win) {
+          startSec = win.startSec;
+          cropX = win.cropX;
+          cropY = win.cropY;
+          const winDur = Math.max(0.2, win.endSec - win.startSec);
+          const minSp = Math.max(0.5, Math.min(1.5, v.minSpeed ?? 0.85));
+          const maxSp = Math.max(minSp, Math.min(2.0, v.maxSpeed ?? 1.45));
+          const ideal = srcDur / winDur;
+          speed = Number(Math.max(minSp, Math.min(maxSp, ideal)).toFixed(3));
+          const resulting = srcDur / speed;
+          if (Math.abs(resulting - winDur) <= 0.25 && win.source === 'lips') {
+            confidence = 'high';
+          } else if (Math.abs(resulting - winDur) <= 0.6) {
+            confidence = 'medium';
+          } else {
+            confidence = 'low';
+            warnings.push(`Window ${winDur.toFixed(2)}s vs fitted stem ${resulting.toFixed(2)}s (ideal ${ideal.toFixed(2)}x).`);
+          }
+          if (win.source === 'audio_rms') {
+            warnings.push('Matched via RMS audio energy (face not prominent); verify lip timing by ear.');
+          }
+        } else {
+          warnings.push('No spare speaking window found; placed sequentially after previous stem.');
+        }
+        const resultingDur = Number((srcDur / speed).toFixed(3));
+        fallbackCursor = Math.max(fallbackCursor, Number((startSec + resultingDur + 0.08).toFixed(3)));
+        matches.push({
+          index: i,
+          voicePath: v.path,
+          sourceTrimStartSec: trimStart,
+          sourceTrimEndSec: trimEnd,
+          sourceDurSec: Number(srcDur.toFixed(3)),
+          matchedWindow: win ? { startSec: win.startSec, endSec: win.endSec, source: win.source, ...(win.zone ? { zone: win.zone } : {}) } : null,
+          recommendedStartSec: Number(startSec.toFixed(3)),
+          recommendedSpeed: speed,
+          resultingDurSec: resultingDur,
+          cropX,
+          cropY,
+          confidence,
+          ...(transcript !== undefined ? { transcript } : {}),
+          warnings,
+        });
+      }
+
+      return {
+        videoAssetPath: args.videoAssetPath,
+        sourceMode: usingLipWindows ? 'mediapipe_lips_multi_speaker' : 'audio_rms_fallback',
+        faceDetectedRatio: lipResult?.faceDetectedRatio ?? 0,
+        speakerTracksCount: lipResult?.speakerTracks?.length ?? 0,
+        windowsDetected: windows.length,
+        matches,
+      };
+    },
+  },
+  {
     name: 'opentv_editor_generate_ambience',
     title: 'Generate Procedural Ambience Bed',
     description:
@@ -4721,6 +4956,8 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_editor_detect_lips: 'asset',
   opentv_editor_transcribe_words: 'asset',
   opentv_editor_generate_ambience: 'asset',
+  opentv_editor_qa_check: 'asset',
+  opentv_editor_auto_match: 'asset',
   opentv_editor_export_preset: 'canvas',
   opentv_editor_apply_preset: 'canvas',
   opentv_export_project: 'export',
