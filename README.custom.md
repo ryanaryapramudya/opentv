@@ -63,7 +63,10 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 | `opentv_editor_generate_ambience` | Buat bed ambience stereo WAV loopable (`outdoor-breeze`, `city-distant`, `room-tone`) |
 | `opentv_editor_export_preset` | Ekspor resep timeline bebas path file |
 | `opentv_editor_apply_preset` | Terapkan resep timeline ke canvas/proyek cabang (mendukung `dryRun`) |
-| `opentv_stitch_video` | Render MP4 final / tes parsial dengan seluruh opsi Fase 1–3A.5 |
+| `opentv_editor_rollback` | Daftar / pulihkan hingga 10 snapshot timeline terakhir (`.opentv/editor-history/`) |
+| `opentv_editor_qa_check` | QA otomatis MP4 final (`blackdetect`, `freezedetect`, `ebur128`, clipping, VO overlap, contact sheet 4×3) |
+| `opentv_editor_auto_match` | Cocokkan daftar stem VO ke speaking window video (multi-speaker lip + fallback RMS) dengan confidence score |
+| `opentv_stitch_video` | Render MP4 final / tes parsial dengan seluruh opsi Fase 1–3C + 2× supersampled `zoompan` + 3-point WB color match |
 
 ---
 

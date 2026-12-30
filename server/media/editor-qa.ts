@@ -165,7 +165,7 @@ export async function runEditorQaCheck(
       [
         '-y',
         '-i', absPath,
-        '-vf', `fps=${fpsExpr},scale=320:-2,tile=${cols}x${rows}`,
+        '-vf', `fps=${fpsExpr},scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,tile=${cols}x${rows}`,
         '-frames:v', '1',
         absSheet,
       ],

@@ -516,6 +516,115 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
 
           <details className="otv-ve-disclosure">
             <summary className="otv-ve-disclosure-summary">
+              <span className="otv-ve-disclosure-title">Audio Polish</span>
+              <span className="otv-ve-disclosure-meta">
+                <span className="otv-ve-disclosure-value">
+                  {[
+                    selectedClip.preservePitch === false ? 'Pitch shift' : 'Keep pitch',
+                    selectedClip.denoise ? 'Denoise' : null,
+                    selectedClip.vocalEq ? 'Vocal EQ' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+                <RiArrowRightSLine size={13} className="otv-ve-disclosure-chevron" aria-hidden="true" />
+              </span>
+            </summary>
+            <div className="otv-ve-disclosure-body">
+              <div className="otv-ve-toggle-list">
+                <label className="otv-ve-toggle-row">
+                  <span className="otv-ve-toggle-label-group">
+                    <input
+                      type="checkbox"
+                      checked={selectedClip.preservePitch !== false}
+                      onChange={(e) =>
+                        updateClip(selectedClip.id, { preservePitch: e.target.checked }, true)
+                      }
+                    />
+                    <span>Preserve pitch (Keep Pitch)</span>
+                  </span>
+                </label>
+                <label className="otv-ve-toggle-row">
+                  <span className="otv-ve-toggle-label-group">
+                    <input
+                      type="checkbox"
+                      checked={selectedClip.denoise === true}
+                      onChange={(e) =>
+                        updateClip(selectedClip.id, { denoise: e.target.checked }, true)
+                      }
+                    />
+                    <span>Denoise (wind / hum)</span>
+                  </span>
+                </label>
+                <label className="otv-ve-toggle-row">
+                  <span className="otv-ve-toggle-label-group">
+                    <input
+                      type="checkbox"
+                      checked={selectedClip.vocalEq === true}
+                      onChange={(e) =>
+                        updateClip(selectedClip.id, { vocalEq: e.target.checked }, true)
+                      }
+                    />
+                    <span>Vocal EQ (mid-presence)</span>
+                  </span>
+                </label>
+              </div>
+              <div className="otv-ve-field">
+                <div className="otv-ve-label-row">
+                  <span className="otv-ve-label">High-pass filter</span>
+                  <span className="otv-ve-value">
+                    {(selectedClip.highpassHz ?? 0) > 0 ? `${selectedClip.highpassHz} Hz` : 'Off'}
+                  </span>
+                </div>
+                <Slider
+                  label="High-pass frequency"
+                  value={selectedClip.highpassHz ?? 0}
+                  min={0}
+                  max={200}
+                  step={10}
+                  onPreview={(val) =>
+                    updateClip(selectedClip.id, { highpassHz: val > 0 ? val : undefined }, false)
+                  }
+                  onCommit={(val) =>
+                    updateClip(selectedClip.id, { highpassHz: val > 0 ? val : undefined }, true)
+                  }
+                />
+              </div>
+              {(selectedClip.muteRanges?.length ?? 0) > 0 && (
+                <div className="otv-ve-status-strip">
+                  <span className="otv-ve-status-text">
+                    Mute ranges: {selectedClip.muteRanges!.length}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => updateClip(selectedClip.id, { muteRanges: [] }, true)}
+                  >
+                    Clear
+                  </Button>
+                </div>
+              )}
+              {(selectedClip.volumeKeyframes?.length ?? 0) > 0 && (
+                <div className="otv-ve-status-strip">
+                  <span className="otv-ve-status-text">
+                    Volume keyframes: {selectedClip.volumeKeyframes!.length}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => updateClip(selectedClip.id, { volumeKeyframes: [] }, true)}
+                  >
+                    Clear
+                  </Button>
+                </div>
+              )}
+            </div>
+          </details>
+
+          <details className="otv-ve-disclosure">
+            <summary className="otv-ve-disclosure-summary">
               <span className="otv-ve-disclosure-title">
                 {isZh ? '裁剪与精确时间' : 'Trim & Timing'}
               </span>
@@ -1013,7 +1122,7 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
                   }
                 />
               </div>
-              {((selectedClip.zoom ?? 1) > 1.001 || (selectedClip.zoomEnd ?? 1) > 1.001) && (
+              {((selectedClip.zoom ?? 1) > 1.001 || (selectedClip.zoomEnd ?? 1) > 1.001 || (selectedClip.zoomKeyframes?.length ?? 0) > 0) && (
                 <Button
                   type="button"
                   size="xs"
@@ -1021,13 +1130,103 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
                   onClick={() =>
                     updateClip(
                       selectedClip.id,
-                      { zoom: 1, zoomEnd: 1, cropX: 0.5, cropY: 0.5 },
+                      { zoom: 1, zoomEnd: 1, zoomKeyframes: [], cropX: 0.5, cropY: 0.5 },
                       true,
                     )
                   }
                 >
                   Reset zoom
                 </Button>
+              )}
+              <div className="otv-ve-field">
+                <span className="otv-ve-label">Zoom easing</span>
+                <div className="otv-ve-pill-grid is-cols-3">
+                  {(
+                    [
+                      { value: 'linear', label: 'Linear' },
+                      { value: 'easeOut', label: 'Ease Out' },
+                      { value: 'easeInOut', label: 'In-Out' },
+                    ] as const
+                  ).map((opt) => (
+                    <Button
+                      key={opt.value}
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="otv-editor-toggle"
+                      aria-pressed={(selectedClip.zoomEasing ?? 'linear') === opt.value}
+                      onClick={() =>
+                        updateClip(selectedClip.id, { zoomEasing: opt.value }, true)
+                      }
+                    >
+                      {opt.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+              <div className="otv-ve-field">
+                <div className="otv-ve-label-row">
+                  <span className="otv-ve-label">Freeze end</span>
+                  <span className="otv-ve-value">{(selectedClip.freezeEndSec ?? 0).toFixed(1)}s</span>
+                </div>
+                <Slider
+                  label="Freeze end duration"
+                  value={clampNum(selectedClip.freezeEndSec ?? 0, 0, 5)}
+                  min={0}
+                  max={5}
+                  step={0.1}
+                  onPreview={(val) =>
+                    updateClip(selectedClip.id, { freezeEndSec: val > 0 ? roundSec(val) : undefined }, false)
+                  }
+                  onCommit={(val) =>
+                    updateClip(selectedClip.id, { freezeEndSec: val > 0 ? roundSec(val) : undefined }, true)
+                  }
+                />
+              </div>
+              {(selectedClip.zoomKeyframes?.length ?? 0) > 0 && (
+                <div className="otv-ve-status-strip">
+                  <span className="otv-ve-status-text">
+                    Zoom keyframes: {selectedClip.zoomKeyframes!.length}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => updateClip(selectedClip.id, { zoomKeyframes: [] }, true)}
+                  >
+                    Clear
+                  </Button>
+                </div>
+              )}
+              {(selectedClip.speedSegments?.length ?? 0) > 0 && (
+                <div className="otv-ve-status-strip">
+                  <span className="otv-ve-status-text">
+                    Speed segments: {selectedClip.speedSegments!.length}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => updateClip(selectedClip.id, { speedSegments: [] }, true)}
+                  >
+                    Clear
+                  </Button>
+                </div>
+              )}
+              {(selectedClip.muteRanges?.length ?? 0) > 0 && (
+                <div className="otv-ve-status-strip">
+                  <span className="otv-ve-status-text">
+                    Mute ranges: {selectedClip.muteRanges!.length}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => updateClip(selectedClip.id, { muteRanges: [] }, true)}
+                  >
+                    Clear
+                  </Button>
+                </div>
               )}
             </div>
           </details>
@@ -1534,7 +1733,109 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
               <span>Loudness (-14 LUFS)</span>
             </span>
           </label>
+
+          <label
+            className="otv-ve-toggle-row"
+            title="Match clip exposure, saturation, and white balance to clip 1 (3-point median)"
+          >
+            <span className="otv-ve-toggle-label-group">
+              <input
+                type="checkbox"
+                checked={timeline.autoColorMatch === true}
+                onChange={(e) =>
+                  onChangeTimeline({ ...timeline, autoColorMatch: e.target.checked }, true)
+                }
+              />
+              <span>Auto color match</span>
+            </span>
+          </label>
         </div>
+
+        <details className="otv-ve-disclosure">
+          <summary className="otv-ve-disclosure-summary">
+            <span className="otv-ve-disclosure-title">Audio Mastering</span>
+            <span className="otv-ve-disclosure-meta">
+              <span className="otv-ve-disclosure-value">
+                {(timeline.audioCrossfadeSec ?? 0).toFixed(2)}s xfade
+              </span>
+              <RiArrowRightSLine size={13} className="otv-ve-disclosure-chevron" aria-hidden="true" />
+            </span>
+          </summary>
+          <div className="otv-ve-disclosure-body">
+            <div className="otv-ve-field">
+              <div className="otv-ve-label-row">
+                <span className="otv-ve-label">Audio crossfade</span>
+                <span className="otv-ve-value">{(timeline.audioCrossfadeSec ?? 0).toFixed(2)}s</span>
+              </div>
+              <Slider
+                label="Audio crossfade"
+                value={clampNum(timeline.audioCrossfadeSec ?? 0, 0, 1.5)}
+                min={0}
+                max={1.5}
+                step={0.05}
+                onPreview={(val) =>
+                  onChangeTimeline({ ...timeline, audioCrossfadeSec: val > 0 ? roundSec(val) : undefined }, false)
+                }
+                onCommit={(val) =>
+                  onChangeTimeline({ ...timeline, audioCrossfadeSec: val > 0 ? roundSec(val) : undefined }, true)
+                }
+              />
+            </div>
+            <div className="otv-ve-field">
+              <div className="otv-ve-label-row">
+                <span className="otv-ve-label">Duck ratio</span>
+                <span className="otv-ve-value">{(timeline.duckOptions?.ratio ?? 6).toFixed(0)}:1</span>
+              </div>
+              <Slider
+                label="Duck ratio"
+                value={clampNum(timeline.duckOptions?.ratio ?? 6, 1, 20)}
+                min={1}
+                max={20}
+                step={1}
+                disabled={timeline.duckBgm !== true}
+                onPreview={(val) =>
+                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), ratio: val } }, false)
+                }
+                onCommit={(val) =>
+                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), ratio: val } }, true)
+                }
+              />
+            </div>
+            <div className="otv-ve-field">
+              <div className="otv-ve-label-row">
+                <span className="otv-ve-label">Duck release</span>
+                <span className="otv-ve-value">{Math.round(timeline.duckOptions?.releaseMs ?? 350)} ms</span>
+              </div>
+              <Slider
+                label="Duck release"
+                value={clampNum(timeline.duckOptions?.releaseMs ?? 350, 50, 1500)}
+                min={50}
+                max={1500}
+                step={50}
+                disabled={timeline.duckBgm !== true}
+                onPreview={(val) =>
+                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), releaseMs: val } }, false)
+                }
+                onCommit={(val) =>
+                  onChangeTimeline({ ...timeline, duckOptions: { ...(timeline.duckOptions ?? {}), releaseMs: val } }, true)
+                }
+              />
+            </div>
+            {timeline.lutPath && (
+              <div className="otv-ve-status-strip">
+                <span className="otv-ve-status-text">LUT: {timeline.lutPath.split('/').pop()}</span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => onChangeTimeline({ ...timeline, lutPath: undefined }, true)}
+                >
+                  Clear
+                </Button>
+              </div>
+            )}
+          </div>
+        </details>
 
         <details className="otv-ve-disclosure" data-testid="disclosure-export-params">
           <summary className="otv-ve-disclosure-summary">
@@ -1614,10 +1915,31 @@ export const EditorInspector: React.FC<EditorInspectorProps> = ({
               variant="ghost"
               onClick={() => onChangeTimeline({ ...timeline, overlays: [] }, true)}
             >
-              Clear
+              Clear all
             </Button>
           )}
         </div>
+        {(timeline.overlays ?? []).map((ov) => (
+          <div key={ov.id} className="otv-ve-status-strip">
+            <span className="otv-ve-status-text">
+              {ov.label ?? ov.assetPath.split('/').pop()} ({ov.startSec.toFixed(1)}s–{(ov.startSec + ov.durationSec).toFixed(1)}s
+              {ov.slideFrom && ov.slideFrom !== 'none' ? ` · slide ${ov.slideFrom}` : ''})
+            </span>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() =>
+                onChangeTimeline(
+                  { ...timeline, overlays: (timeline.overlays ?? []).filter((x) => x.id !== ov.id) },
+                  true,
+                )
+              }
+            >
+              Remove
+            </Button>
+          </div>
+        ))}
 
         <p className="otv-ve-inspector-hint">
           {isZh

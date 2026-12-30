@@ -69,6 +69,82 @@ function applyEasing(u: number, easing?: string): number {
   return t;
 }
 
+function isInMuteRange(clip: EditorTimelineClip, localSourceSec: number): boolean {
+  const ranges = clip.muteRanges;
+  if (!ranges || ranges.length === 0) return false;
+  return ranges.some((r) => localSourceSec >= r.startSec && localSourceSec <= r.endSec);
+}
+
+function evalClipVolume(clip: EditorTimelineClip, localSec: number): number | undefined {
+  const kfs = clip.volumeKeyframes;
+  if (!kfs || kfs.length === 0) return clip.volume;
+  const sorted = [...kfs]
+    .filter((k) => Number.isFinite(k.atSec) && Number.isFinite(k.volume))
+    .sort((a, b) => a.atSec - b.atSec);
+  if (sorted.length === 0) return clip.volume;
+  if (sorted.length === 1 || localSec <= sorted[0]!.atSec) return clampNum(sorted[0]!.volume, 0, 4);
+  const last = sorted[sorted.length - 1]!;
+  if (localSec >= last.atSec) return clampNum(last.volume, 0, 4);
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i]!;
+    const b = sorted[i + 1]!;
+    if (localSec <= b.atSec) {
+      const u = clampNum((localSec - a.atSec) / Math.max(1e-4, b.atSec - a.atSec), 0, 1);
+      return clampNum(a.volume + (b.volume - a.volume) * u, 0, 4);
+    }
+  }
+  return clip.volume;
+}
+
+function evalClipSpeedAtLocalSource(clip: EditorTimelineClip, localSourceSec: number): number {
+  const base = clampNum(clip.speed ?? 1, 0.5, 2.0);
+  const segs = clip.speedSegments;
+  if (!segs || segs.length === 0) return base;
+  const hit = segs.find((s) => localSourceSec >= s.startSec && localSourceSec < s.endSec);
+  return hit ? clampNum(hit.speed, 0.5, 2.0) : base;
+}
+
+function getOverlayPreviewStyle(
+  ov: NonNullable<EditorTimelineState['overlays']>[number],
+  playheadSec: number,
+): React.CSSProperties {
+  const scale = clampNum(ov.scale ?? 0.25, 0.05, 1);
+  const ox = clampNum(ov.x ?? 0.5, 0, 1);
+  const oy = clampNum(ov.y ?? 0.5, 0, 1);
+  const baseOpacity = clampNum(ov.opacity ?? 1, 0, 1);
+  const elapsed = Math.max(0, playheadSec - ov.startSec);
+  const remaining = Math.max(0, ov.startSec + ov.durationSec - playheadSec);
+  const fadeIn = ov.fadeInSec !== undefined && Number.isFinite(ov.fadeInSec)
+    ? Math.max(0, Math.min(ov.durationSec / 2, ov.fadeInSec))
+    : 0;
+  const fadeOut = ov.fadeOutSec !== undefined && Number.isFinite(ov.fadeOutSec)
+    ? Math.max(0, Math.min(ov.durationSec / 2, ov.fadeOutSec))
+    : 0;
+  let opacity = baseOpacity;
+  if (fadeIn > 0.01 && elapsed < fadeIn) opacity *= elapsed / fadeIn;
+  if (fadeOut > 0.01 && remaining < fadeOut) opacity *= remaining / fadeOut;
+
+  let tx = `-${(ox * 100).toFixed(2)}%`;
+  let ty = `-${(oy * 100).toFixed(2)}%`;
+  const slideDur = Math.min(ov.durationSec, fadeIn > 0.05 ? fadeIn : 0.35);
+  if (ov.slideFrom && ov.slideFrom !== 'none' && elapsed < slideDur) {
+    const ease = 1 - Math.pow(1 - clampNum(elapsed / Math.max(0.05, slideDur), 0, 1), 2);
+    const inv = (1 - ease) * 100;
+    if (ov.slideFrom === 'left') tx = `calc(-${(ox * 100).toFixed(2)}% - ${inv.toFixed(1)}%)`;
+    else if (ov.slideFrom === 'right') tx = `calc(-${(ox * 100).toFixed(2)}% + ${inv.toFixed(1)}%)`;
+    else if (ov.slideFrom === 'top') ty = `calc(-${(oy * 100).toFixed(2)}% - ${inv.toFixed(1)}%)`;
+    else if (ov.slideFrom === 'bottom') ty = `calc(-${(oy * 100).toFixed(2)}% + ${inv.toFixed(1)}%)`;
+  }
+
+  return {
+    width: `${(scale * 100).toFixed(2)}%`,
+    left: `${(ox * 100).toFixed(2)}%`,
+    top: `${(oy * 100).toFixed(2)}%`,
+    transform: `translate(${tx}, ${ty})`,
+    opacity: clampNum(opacity, 0, 1),
+  };
+}
+
 function getPreviewVisualStyle(
   clip: EditorTimelineClip,
   playheadSec: number,
@@ -337,18 +413,26 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
   useEffect(() => {
     const el = activeVideoRef.current;
     if (!el || !activeClip || activeClip.kind !== 'video') return;
-    const speed = clampNum(activeClip.speed ?? 1, 0.5, 2.0);
-    const targetTime = computeClipTargetTime(activeClip, playheadSec, el.duration);
+    const localSec = Math.max(0, playheadSec - activeClip.startSec);
+    const freezeEndSec = activeClip.freezeEndSec && activeClip.freezeEndSec > 0 ? activeClip.freezeEndSec : 0;
+    const isFrozen = freezeEndSec > 0 && localSec >= Math.max(0, activeClip.durationSec - freezeEndSec);
+    const rawTargetTime = computeClipTargetTime(activeClip, playheadSec, el.duration);
+    const localSourceSec = Math.max(0, rawTargetTime - (activeClip.trimStartSec ?? 0));
+    const speed = evalClipSpeedAtLocalSource(activeClip, localSourceSec);
+    const targetTime = isFrozen && Number.isFinite(el.duration)
+      ? Math.max(0, Math.min(el.duration - 0.04, activeClip.trimEndSec ?? el.duration))
+      : rawTargetTime;
     el.playbackRate = speed;
     if ('preservesPitch' in el) el.preservesPitch = activeClip.preservePitch !== false;
     el.muted =
       muted ||
       autoplayMutedRef.current ||
       Boolean(activeClip.muted) ||
-      timeline.keepClipAudio === false;
-    previewVolume.apply(el, activeClip.volume, playing);
+      timeline.keepClipAudio === false ||
+      isInMuteRange(activeClip, localSourceSec);
+    previewVolume.apply(el, evalClipVolume(activeClip, localSec), playing && !isFrozen);
 
-    if (playing) {
+    if (playing && !isFrozen) {
       if (
         el.readyState >= 2 &&
         !el.seeking &&
@@ -417,13 +501,15 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
         playheadSec < clip.startSec + clip.durationSec;
 
       const speed = clampNum(clip.speed ?? 1, 0.5, 2.0);
+      const localSec = Math.max(0, playheadSec - clip.startSec);
+      const localSourceSec = localSec * speed;
       const targetTime = Math.max(
         0,
-        (clip.trimStartSec ?? 0) + (playheadSec - clip.startSec) * speed,
+        (clip.trimStartSec ?? 0) + localSourceSec,
       );
 
-      el.muted = muted || Boolean(clip.muted);
-      previewVolume.apply(el, clip.volume, playing && isActive);
+      el.muted = muted || Boolean(clip.muted) || isInMuteRange(clip, localSourceSec);
+      previewVolume.apply(el, evalClipVolume(clip, localSec), playing && isActive);
       el.playbackRate = speed;
       if ('preservesPitch' in el) el.preservesPitch = clip.preservePitch !== false;
 
@@ -628,18 +714,8 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
                   const owner = ov.sourceProjectId || projectId;
                   const src = owner ? api.getAssetFileUrl(owner, ov.assetPath) : '';
                   if (!src) return null;
-                  const scale = clampNum(ov.scale ?? 0.25, 0.05, 1);
-                  const ox = clampNum(ov.x ?? 0.5, 0, 1);
-                  const oy = clampNum(ov.y ?? 0.5, 0, 1);
-                  const opacity = clampNum(ov.opacity ?? 1, 0, 1);
                   const isVideo = /\.(mp4|mov|webm|m4v)$/i.test(ov.assetPath);
-                  const style: React.CSSProperties = {
-                    width: `${(scale * 100).toFixed(2)}%`,
-                    left: `${(ox * 100).toFixed(2)}%`,
-                    top: `${(oy * 100).toFixed(2)}%`,
-                    transform: `translate(-${(ox * 100).toFixed(2)}%, -${(oy * 100).toFixed(2)}%)`,
-                    opacity,
-                  };
+                  const style = getOverlayPreviewStyle(ov, playheadSec);
                   return isVideo ? (
                     <video
                       key={ov.id}
