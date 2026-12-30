@@ -62,35 +62,82 @@ function resolveMediaSrc(projectId: string | null, clip: EditorTimelineClip): st
   return resolveMediaCandidates(projectId, clip)[0] ?? '';
 }
 
+function applyEasing(u: number, easing?: string): number {
+  const t = clampNum(u, 0, 1);
+  if (easing === 'easeOut') return 1 - (1 - t) * (1 - t);
+  if (easing === 'easeInOut') return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  return t;
+}
+
 function getPreviewVisualStyle(
   clip: EditorTimelineClip,
   playheadSec: number,
 ): React.CSSProperties {
   const filter = getPreviewCssFilter(clip);
-  const zoomStart =
-    clip.zoom !== undefined && Number.isFinite(clip.zoom)
-      ? clampNum(clip.zoom, 1, 3)
-      : 1;
-  const zoomEnd =
-    clip.zoomEnd !== undefined && Number.isFinite(clip.zoomEnd)
-      ? clampNum(clip.zoomEnd, 1, 3)
-      : zoomStart;
-  const progress =
-    clip.durationSec > 0
-      ? clampNum((playheadSec - clip.startSec) / clip.durationSec, 0, 1)
-      : 0;
-  const zoom = zoomStart + (zoomEnd - zoomStart) * progress;
-  if (zoom <= 1.001) {
-    return { filter };
-  }
-  const cropX =
+  const localSec = Math.max(0, playheadSec - clip.startSec);
+  const baseCropX =
     clip.cropX !== undefined && Number.isFinite(clip.cropX)
       ? clampNum(clip.cropX, 0, 1)
       : 0.5;
-  const cropY =
+  const baseCropY =
     clip.cropY !== undefined && Number.isFinite(clip.cropY)
       ? clampNum(clip.cropY, 0, 1)
       : 0.5;
+
+  let zoom = 1;
+  let cropX = baseCropX;
+  let cropY = baseCropY;
+
+  const kfs = (clip.zoomKeyframes ?? [])
+    .filter((k) => Number.isFinite(k.atSec) && Number.isFinite(k.zoom))
+    .sort((a, b) => a.atSec - b.atSec);
+  if (kfs.length >= 2) {
+    if (localSec <= kfs[0]!.atSec) {
+      zoom = clampNum(kfs[0]!.zoom, 1, 3);
+      cropX = clampNum(kfs[0]!.cropX ?? baseCropX, 0, 1);
+      cropY = clampNum(kfs[0]!.cropY ?? baseCropY, 0, 1);
+    } else if (localSec >= kfs[kfs.length - 1]!.atSec) {
+      const last = kfs[kfs.length - 1]!;
+      zoom = clampNum(last.zoom, 1, 3);
+      cropX = clampNum(last.cropX ?? baseCropX, 0, 1);
+      cropY = clampNum(last.cropY ?? baseCropY, 0, 1);
+    } else {
+      for (let i = 0; i < kfs.length - 1; i++) {
+        const a = kfs[i]!;
+        const b = kfs[i + 1]!;
+        if (localSec <= b.atSec) {
+          const u = applyEasing(
+            (localSec - a.atSec) / Math.max(1e-4, b.atSec - a.atSec),
+            b.easing ?? a.easing ?? clip.zoomEasing,
+          );
+          zoom = clampNum(a.zoom + (b.zoom - a.zoom) * u, 1, 3);
+          const ax = clampNum(a.cropX ?? baseCropX, 0, 1);
+          const bx = clampNum(b.cropX ?? baseCropX, 0, 1);
+          const ay = clampNum(a.cropY ?? baseCropY, 0, 1);
+          const by = clampNum(b.cropY ?? baseCropY, 0, 1);
+          cropX = ax + (bx - ax) * u;
+          cropY = ay + (by - ay) * u;
+          break;
+        }
+      }
+    }
+  } else {
+    const zoomStart =
+      clip.zoom !== undefined && Number.isFinite(clip.zoom)
+        ? clampNum(clip.zoom, 1, 3)
+        : 1;
+    const zoomEnd =
+      clip.zoomEnd !== undefined && Number.isFinite(clip.zoomEnd)
+        ? clampNum(clip.zoomEnd, 1, 3)
+        : zoomStart;
+    const rawU = clip.durationSec > 0 ? clampNum(localSec / clip.durationSec, 0, 1) : 0;
+    const easedU = applyEasing(rawU, clip.zoomEasing);
+    zoom = zoomStart + (zoomEnd - zoomStart) * easedU;
+  }
+
+  if (zoom <= 1.001) {
+    return { filter };
+  }
   return {
     filter,
     transform: `scale(${zoom.toFixed(4)})`,
@@ -293,6 +340,7 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
     const speed = clampNum(activeClip.speed ?? 1, 0.5, 2.0);
     const targetTime = computeClipTargetTime(activeClip, playheadSec, el.duration);
     el.playbackRate = speed;
+    if ('preservesPitch' in el) el.preservesPitch = activeClip.preservePitch !== false;
     el.muted =
       muted ||
       autoplayMutedRef.current ||
@@ -377,6 +425,7 @@ export const EditorPreviewMonitor: React.FC<EditorPreviewMonitorProps> = ({
       el.muted = muted || Boolean(clip.muted);
       previewVolume.apply(el, clip.volume, playing && isActive);
       el.playbackRate = speed;
+      if ('preservesPitch' in el) el.preservesPitch = clip.preservePitch !== false;
 
       if (playing && isActive) {
         if (Math.abs(el.currentTime - targetTime) > 0.28) {

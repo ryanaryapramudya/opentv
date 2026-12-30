@@ -297,6 +297,29 @@ export type EditorFilterPreset =
 
 export type EditorTrackKind = 'video' | 'audio-vo' | 'audio-bgm' | 'audio-sfx';
 
+export type EditorZoomEasing = 'linear' | 'easeInOut' | 'easeOut';
+
+export interface EditorZoomKeyframe {
+  atSec: number;
+  zoom: number;
+  cropX?: number;
+  cropY?: number;
+  easing?: EditorZoomEasing;
+}
+
+export interface EditorVolumeKeyframe {
+  atSec: number;
+  volume: number;
+}
+
+export interface EditorDuckOptions {
+  threshold?: number;
+  ratio?: number;
+  attackMs?: number;
+  releaseMs?: number;
+  makeup?: number;
+}
+
 export interface EditorTimelineClip {
   id: string;
   label: string;
@@ -309,13 +332,19 @@ export interface EditorTimelineClip {
   trimStartSec?: number;
   trimEndSec?: number;
   speed?: number;
+  preservePitch?: boolean;
   zoom?: number;
   zoomEnd?: number;
+  zoomEasing?: EditorZoomEasing;
+  zoomKeyframes?: EditorZoomKeyframe[];
   cropX?: number;
   cropY?: number;
+  freezeEndSec?: number;
   fadeInSec?: number;
   fadeOutSec?: number;
+  highpassHz?: number;
   volume?: number;
+  volumeKeyframes?: EditorVolumeKeyframe[];
   muted?: boolean;
   brightness?: number;
   contrast?: number;
@@ -352,6 +381,7 @@ export interface EditorTimelineState {
   burnSubtitles?: boolean;
   keepClipAudio?: boolean;
   duckBgm?: boolean;
+  duckOptions?: EditorDuckOptions;
   loudnorm?: boolean;
   subtitleLanguage?: string;
   lastRenderedAssetPath?: string;

@@ -37,6 +37,10 @@ import type {
   EditorSubtitleItem,
   EditorTimelineClip,
   EditorTimelineState,
+  EditorDuckOptions,
+  EditorVolumeKeyframe,
+  EditorZoomEasing,
+  EditorZoomKeyframe,
   ModelDescriptor,
   ModelModality,
   NodeType,
@@ -2695,10 +2699,25 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             trimEndSec: z.number().positive().optional(),
             durationSec: z.number().positive().optional(),
             speed: z.number().min(0.5).max(2).optional(),
+            preservePitch: z.boolean().optional(),
             zoom: z.number().min(1).max(3).optional(),
             zoomEnd: z.number().min(1).max(3).optional(),
+            zoomEasing: z.enum(['linear', 'easeInOut', 'easeOut']).optional(),
+            zoomKeyframes: z
+              .array(
+                z.object({
+                  atSec: z.number().nonnegative(),
+                  zoom: z.number().min(1).max(3),
+                  cropX: z.number().min(0).max(1).optional(),
+                  cropY: z.number().min(0).max(1).optional(),
+                  easing: z.enum(['linear', 'easeInOut', 'easeOut']).optional(),
+                }),
+              )
+              .optional(),
             cropX: z.number().min(0).max(1).optional(),
             cropY: z.number().min(0).max(1).optional(),
+            freezeEndSec: z.number().nonnegative().max(10).optional(),
+            highpassHz: z.number().min(20).max(500).optional(),
             volume: z.number().nonnegative().max(4).optional(),
             muted: z.boolean().optional(),
           }),
@@ -2713,10 +2732,20 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             trimStartSec: z.number().nonnegative().optional(),
             durationSec: z.number().positive().optional(),
             speed: z.number().min(0.5).max(2).optional(),
+            preservePitch: z.boolean().optional(),
             fadeInSec: z.number().nonnegative().max(10).optional(),
             fadeOutSec: z.number().nonnegative().max(10).optional(),
+            highpassHz: z.number().min(20).max(500).optional(),
             autoTrimSilence: z.boolean().optional(),
             volume: z.number().nonnegative().max(4).optional(),
+            volumeKeyframes: z
+              .array(
+                z.object({
+                  atSec: z.number().nonnegative(),
+                  volume: z.number().nonnegative().max(4),
+                }),
+              )
+              .optional(),
             loop: z.boolean().optional(),
           }),
         )
@@ -2760,8 +2789,19 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         .optional(),
       keepClipAudio: z.boolean().optional(),
       duckBgm: z.boolean().optional(),
+      duckOptions: z
+        .object({
+          threshold: z.number().min(0.001).max(0.5).optional(),
+          ratio: z.number().min(1).max(20).optional(),
+          attackMs: z.number().min(1).max(2000).optional(),
+          releaseMs: z.number().min(1).max(5000).optional(),
+          makeup: z.number().min(1).max(10).optional(),
+        })
+        .optional(),
       loudnorm: z.boolean().optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
+      rangeStartSec: z.number().nonnegative().optional(),
+      rangeEndSec: z.number().positive().optional(),
     },
     handler: async (args, deps) => {
       const project = await deps.projectStore.getProject(String(args.projectId));
@@ -2776,10 +2816,15 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             trimEndSec?: number;
             durationSec?: number;
             speed?: number;
+            preservePitch?: boolean;
             zoom?: number;
             zoomEnd?: number;
+            zoomEasing?: EditorZoomEasing;
+            zoomKeyframes?: EditorZoomKeyframe[];
             cropX?: number;
             cropY?: number;
+            freezeEndSec?: number;
+            highpassHz?: number;
             volume?: number;
             muted?: boolean;
           }>)
@@ -2799,10 +2844,13 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
               trimStartSec?: number;
               durationSec?: number;
               speed?: number;
+              preservePitch?: boolean;
               fadeInSec?: number;
               fadeOutSec?: number;
+              highpassHz?: number;
               autoTrimSilence?: boolean;
               volume?: number;
+              volumeKeyframes?: EditorVolumeKeyframe[];
               loop?: boolean;
             }>).map(async (track) => ({
               ...track,
@@ -2884,8 +2932,11 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           subtitles: args.subtitles,
           keepClipAudio: args.keepClipAudio ?? true,
           duckBgm: args.duckBgm,
+          duckOptions: args.duckOptions as EditorDuckOptions | undefined,
           loudnorm: args.loudnorm,
           subtitleLanguage: args.subtitleLanguage,
+          rangeStartSec: args.rangeStartSec,
+          rangeEndSec: args.rangeEndSec,
         });
         deps.signal?.throwIfAborted();
 
@@ -2981,6 +3032,15 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       keepClipAudio: z.boolean().optional(),
       burnSubtitles: z.boolean().optional(),
       duckBgm: z.boolean().optional(),
+      duckOptions: z
+        .object({
+          threshold: z.number().min(0.001).max(0.5).optional(),
+          ratio: z.number().min(1).max(20).optional(),
+          attackMs: z.number().min(1).max(2000).optional(),
+          releaseMs: z.number().min(1).max(5000).optional(),
+          makeup: z.number().min(1).max(10).optional(),
+        })
+        .optional(),
       loudnorm: z.boolean().optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
       defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
@@ -2998,13 +3058,36 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             trimStartSec: z.number().nonnegative().optional(),
             trimEndSec: z.number().positive().optional(),
             speed: z.number().min(0.5).max(2).optional(),
+            preservePitch: z.boolean().optional(),
             zoom: z.number().min(1).max(3).optional(),
             zoomEnd: z.number().min(1).max(3).optional(),
+            zoomEasing: z.enum(['linear', 'easeInOut', 'easeOut']).optional(),
+            zoomKeyframes: z
+              .array(
+                z.object({
+                  atSec: z.number().nonnegative(),
+                  zoom: z.number().min(1).max(3),
+                  cropX: z.number().min(0).max(1).optional(),
+                  cropY: z.number().min(0).max(1).optional(),
+                  easing: z.enum(['linear', 'easeInOut', 'easeOut']).optional(),
+                }),
+              )
+              .optional(),
             cropX: z.number().min(0).max(1).optional(),
             cropY: z.number().min(0).max(1).optional(),
+            freezeEndSec: z.number().nonnegative().max(10).optional(),
             fadeInSec: z.number().nonnegative().max(10).optional(),
             fadeOutSec: z.number().nonnegative().max(10).optional(),
+            highpassHz: z.number().min(20).max(500).optional(),
             volume: z.number().nonnegative().max(4).optional(),
+            volumeKeyframes: z
+              .array(
+                z.object({
+                  atSec: z.number().nonnegative(),
+                  volume: z.number().nonnegative().max(4),
+                }),
+              )
+              .optional(),
             muted: z.boolean().optional(),
             brightness: z.number().min(-1).max(1).optional(),
             contrast: z.number().min(0).max(3).optional(),
@@ -3054,7 +3137,12 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         )
         .optional(),
       autoTrimSilence: z.boolean().optional(),
+      silenceNoiseDb: z.number().min(-70).max(-10).optional(),
+      minSilenceSec: z.number().min(0.05).max(5).optional(),
+      silencePaddingSec: z.number().min(0).max(0.5).optional(),
       autoAlignAudio: z.boolean().optional(),
+      syncFromNodes: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
     },
     handler: async (args, deps) => {
       const projectId = String(args.projectId);
@@ -3081,20 +3169,72 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ? (args.clips as EditorTimelineClip[]).map((c) => ({ ...c }))
         : baseTimeline.clips.map((c) => ({ ...c }));
 
+      const changes = {
+        syncedNodes: [] as Array<{ clipId: string; sourceNodeId: string; fromAssetPath: string; toAssetPath: string }>,
+        trimmed: [] as Array<{ clipId: string; label: string; removedHeadSec: number; removedTailSec: number; trimStartSec: number; trimEndSec: number; durationSec: number }>,
+        aligned: [] as Array<{ clipId: string; label: string; fromStartSec: number; toStartSec: number }>,
+      };
+
+      if (args.syncFromNodes) {
+        const nodeById = new Map(previewCanvas.nodes.map((n) => [n.id, n]));
+        nextClips = nextClips.map((clip) => {
+          if (!clip.sourceNodeId) return clip;
+          const srcNode = nodeById.get(clip.sourceNodeId);
+          if (!srcNode) return clip;
+          const takes = srcNode.data.takeHistory;
+          const activeIdx = srcNode.data.activeTakeIndex;
+          const activeTake =
+            Array.isArray(takes) && typeof activeIdx === 'number' && activeIdx >= 0 && activeIdx < takes.length
+              ? takes[activeIdx]
+              : undefined;
+          const latestAsset = activeTake?.outputAssets?.[0] ?? srcNode.data.outputAssets?.[0];
+          const latestPath = latestAsset?.relativePath;
+          if (!latestPath || latestPath === clip.assetPath) return clip;
+          changes.syncedNodes.push({
+            clipId: clip.id,
+            sourceNodeId: clip.sourceNodeId,
+            fromAssetPath: clip.assetPath,
+            toAssetPath: latestPath,
+          });
+          return {
+            ...clip,
+            assetPath: latestPath,
+            ...(latestAsset.durationSec && latestAsset.durationSec > 0
+              ? { sourceDurationSec: latestAsset.durationSec }
+              : {}),
+          };
+        });
+      }
+
       if (args.autoTrimSilence) {
         const updated: EditorTimelineClip[] = [];
         for (const clip of nextClips) {
           if (clip.track !== 'video' && clip.kind === 'audio' && clip.trimStartSec === undefined && clip.trimEndSec === undefined) {
             const absPath = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
-            const active = await ffmpegMedia.detectAudioActiveRange(absPath, { signal: deps.signal });
+            const active = await ffmpegMedia.detectAudioActiveRange(absPath, {
+              noiseDb: args.silenceNoiseDb,
+              minSilenceSec: args.minSilenceSec,
+              paddingSec: args.silencePaddingSec,
+              signal: deps.signal,
+            });
             if (active.trimmed) {
               const sp = clip.speed !== undefined && Number.isFinite(clip.speed) ? Math.max(0.5, Math.min(2, clip.speed)) : 1;
+              const nextDur = Math.max(0.2, Number(((active.endSec - active.startSec) / sp).toFixed(3)));
+              changes.trimmed.push({
+                clipId: clip.id,
+                label: clip.label,
+                removedHeadSec: Number(active.startSec.toFixed(3)),
+                removedTailSec: Number(Math.max(0, active.sourceDurationSec - active.endSec).toFixed(3)),
+                trimStartSec: active.startSec,
+                trimEndSec: active.endSec,
+                durationSec: nextDur,
+              });
               updated.push({
                 ...clip,
                 sourceDurationSec: active.sourceDurationSec,
                 trimStartSec: active.startSec,
                 trimEndSec: active.endSec,
-                durationSec: Math.max(0.2, Number(((active.endSec - active.startSec) / sp).toFixed(3))),
+                durationSec: nextDur,
               });
               continue;
             }
@@ -3115,6 +3255,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
               trimEndSec: c.trimEndSec,
               durationSec: c.durationSec,
               speed: c.speed,
+              freezeEndSec: c.freezeEndSec,
             })),
           );
           const audioInputs = await Promise.all(
@@ -3131,7 +3272,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           const alignedById = new Map(audioClips.map((c, i) => [c.id, aligned[i]?.startSec]));
           nextClips = nextClips.map((c) => {
             const startSec = alignedById.get(c.id);
-            return startSec !== undefined ? { ...c, startSec } : c;
+            if (startSec !== undefined && Math.abs(startSec - c.startSec) > 0.001) {
+              changes.aligned.push({
+                clipId: c.id,
+                label: c.label,
+                fromStartSec: c.startSec,
+                toStartSec: startSec,
+              });
+              return { ...c, startSec };
+            }
+            return c;
           });
         }
       }
@@ -3144,6 +3294,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.keepClipAudio !== undefined ? { keepClipAudio: args.keepClipAudio } : {}),
         ...(args.burnSubtitles !== undefined ? { burnSubtitles: args.burnSubtitles } : {}),
         ...(args.duckBgm !== undefined ? { duckBgm: args.duckBgm } : {}),
+        ...(args.duckOptions !== undefined ? { duckOptions: args.duckOptions as EditorDuckOptions } : {}),
         ...(args.loudnorm !== undefined ? { loudnorm: args.loudnorm } : {}),
         ...(args.subtitleLanguage !== undefined ? { subtitleLanguage: args.subtitleLanguage } : {}),
         ...(args.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.defaultSubtitleStyle } : {}),
@@ -3151,6 +3302,17 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         subtitles: args.subtitles ? (args.subtitles as EditorSubtitleItem[]) : baseTimeline.subtitles,
         ...(args.overlays !== undefined ? { overlays: args.overlays as EditorOverlayItem[] } : {}),
       };
+
+      if (args.dryRun) {
+        return {
+          dryRun: true,
+          canvasId: previewCanvas.id,
+          canvasRevision: previewCanvas.revision,
+          nodeId: targetNode.id,
+          changes,
+          timeline: nextTimeline,
+        };
+      }
 
       const { canvas, meta: node } = await deps.projectStore.mutateCanvas<CanvasNode>(
         projectId,
@@ -3177,9 +3339,318 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       );
       reportCanvasCommit(deps, canvas, node);
       return {
+        dryRun: false,
         canvasId: canvas.id,
         canvasRevision: canvas.revision,
         nodeId: node.id,
+        changes,
+        timeline: nextTimeline,
+      };
+    },
+  },
+  {
+    name: 'opentv_editor_analyze_audio',
+    title: 'Analyze Audio Speech Windows',
+    description:
+      'Analyze an audio or video asset locally via FFmpeg PCM RMS energy (no external model) to detect speech onset, pauses, and active windows in milliseconds.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      assetPath: z.string().min(1),
+      thresholdDb: z.number().min(-70).max(-5).optional(),
+      windowMs: z.number().int().min(20).max(250).optional(),
+      mergeGapSec: z.number().min(0).max(2).optional(),
+      minSpeechSec: z.number().min(0.02).max(2).optional(),
+    },
+    handler: async (args, deps) => {
+      const absPath = await deps.projectStore.resolveAssetAbsolutePath(
+        String(args.projectId),
+        String(args.assetPath),
+      );
+      const analysis = await ffmpegMedia.analyzeAudioActivity(absPath, {
+        thresholdDb: args.thresholdDb,
+        windowMs: args.windowMs,
+        mergeGapSec: args.mergeGapSec,
+        minSpeechSec: args.minSpeechSec,
+        signal: deps.signal,
+      });
+      return { ...analysis };
+    },
+  },
+  {
+    name: 'opentv_editor_export_preset',
+    title: 'Export Editor Timeline Preset',
+    description:
+      'Export a portable, path-free JSON recipe of a Video Editor timeline (mastering settings plus per-slot trims, speed, zoom keyframes, fades, volume keyframes) for reuse across projects.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const canvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+      const editorNode = args.nodeId
+        ? canvas.nodes.find((n) => n.id === String(args.nodeId))
+        : canvas.nodes.find((n) => n.type === 'editor');
+      if (!editorNode || editorNode.type !== 'editor' || !editorNode.data.editorTimeline) {
+        throw new Error(`No saved editor timeline found on canvas "${canvas.id}".`);
+      }
+      const t = editorNode.data.editorTimeline;
+      const nodeLabelById = new Map(canvas.nodes.map((n) => [n.id, n.data.label]));
+      const counters = new Map<string, number>();
+      const clipRules = t.clips.map((c) => {
+        const idx = counters.get(c.track) ?? 0;
+        counters.set(c.track, idx + 1);
+        return {
+          slotIndex: idx,
+          track: c.track,
+          kind: c.kind,
+          label: c.label,
+          ...(c.sourceNodeId && nodeLabelById.get(c.sourceNodeId)
+            ? { sourceNodeLabel: nodeLabelById.get(c.sourceNodeId) }
+            : {}),
+          startSec: c.startSec,
+          durationSec: c.durationSec,
+          trimStartSec: c.trimStartSec,
+          trimEndSec: c.trimEndSec,
+          speed: c.speed,
+          preservePitch: c.preservePitch,
+          zoom: c.zoom,
+          zoomEnd: c.zoomEnd,
+          zoomEasing: c.zoomEasing,
+          zoomKeyframes: c.zoomKeyframes,
+          cropX: c.cropX,
+          cropY: c.cropY,
+          freezeEndSec: c.freezeEndSec,
+          fadeInSec: c.fadeInSec,
+          fadeOutSec: c.fadeOutSec,
+          highpassHz: c.highpassHz,
+          volume: c.volume,
+          volumeKeyframes: c.volumeKeyframes,
+          muted: c.muted,
+          brightness: c.brightness,
+          contrast: c.contrast,
+          saturation: c.saturation,
+          filterPreset: c.filterPreset,
+          transitionIn: c.transitionIn,
+          transitionDurationSec: c.transitionDurationSec,
+        };
+      });
+      return {
+        presetVersion: 1,
+        aspectRatio: t.aspectRatio,
+        fps: t.fps,
+        resolution: t.resolution,
+        keepClipAudio: t.keepClipAudio,
+        burnSubtitles: t.burnSubtitles,
+        duckBgm: t.duckBgm,
+        duckOptions: t.duckOptions,
+        loudnorm: t.loudnorm,
+        subtitleLanguage: t.subtitleLanguage,
+        defaultSubtitleStyle: t.defaultSubtitleStyle,
+        clipRules,
+      };
+    },
+  },
+  {
+    name: 'opentv_editor_apply_preset',
+    title: 'Apply Editor Timeline Preset',
+    description:
+      'Apply an exported path-free timeline preset onto a target canvas Video Editor node, matching slots by sourceNodeLabel or track slotIndex (supports dryRun).',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      nodeId: z.string().optional(),
+      expectedRevision: EXPECTED_REVISION_SCHEMA,
+      dryRun: z.boolean().optional(),
+      preset: z.object({
+        presetVersion: z.number().int().min(1).default(1),
+        aspectRatio: z.enum(['16:9', '9:16', '1:1', '4:3']).optional(),
+        fps: z.number().int().min(12).max(60).optional(),
+        resolution: z.enum(['720p', '1080p']).optional(),
+        keepClipAudio: z.boolean().optional(),
+        burnSubtitles: z.boolean().optional(),
+        duckBgm: z.boolean().optional(),
+        duckOptions: z
+          .object({
+            threshold: z.number().min(0.001).max(0.5).optional(),
+            ratio: z.number().min(1).max(20).optional(),
+            attackMs: z.number().min(1).max(2000).optional(),
+            releaseMs: z.number().min(1).max(5000).optional(),
+            makeup: z.number().min(1).max(10).optional(),
+          })
+          .optional(),
+        loudnorm: z.boolean().optional(),
+        subtitleLanguage: z.string().min(2).max(16).optional(),
+        defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
+        clipRules: z.array(z.record(z.string(), z.unknown())),
+      }),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const expectedRevision = args.expectedRevision ? String(args.expectedRevision) : undefined;
+      const previewCanvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+      const targetNode = args.nodeId
+        ? previewCanvas.nodes.find((n) => n.id === String(args.nodeId))
+        : previewCanvas.nodes.find((n) => n.type === 'editor');
+      if (!targetNode || targetNode.type !== 'editor') {
+        throw new Error(
+          args.nodeId
+            ? `Editor node "${String(args.nodeId)}" not found on canvas "${previewCanvas.id}".`
+            : `No editor node found on canvas "${previewCanvas.id}". Create an editor node first.`,
+        );
+      }
+      const baseTimeline: EditorTimelineState = targetNode.data.editorTimeline ?? {
+        aspectRatio: '9:16',
+        fps: 24,
+        resolution: '1080p',
+        clips: [],
+        subtitles: [],
+      };
+      const nodeByLabel = new Map(previewCanvas.nodes.map((n) => [n.data.label, n]));
+      const clipsByTrack = new Map<string, EditorTimelineClip[]>();
+      for (const c of baseTimeline.clips) {
+        const list = clipsByTrack.get(c.track) ?? [];
+        list.push(c);
+        clipsByTrack.set(c.track, list);
+      }
+
+      const matched: Array<{ track: string; slotIndex: number; clipId: string; assetPath: string }> = [];
+      const unmatched: Array<{ track: string; slotIndex: number; sourceNodeLabel?: string }> = [];
+      const nextClipMap = new Map(baseTimeline.clips.map((c) => [c.id, { ...c }]));
+
+      for (const rawRule of args.preset.clipRules as Array<Record<string, unknown>>) {
+        const track = String(rawRule.track ?? 'video') as EditorTimelineClip['track'];
+        const slotIndex = Number(rawRule.slotIndex ?? 0);
+        const sourceNodeLabel = typeof rawRule.sourceNodeLabel === 'string' ? rawRule.sourceNodeLabel : undefined;
+        let existingClip = clipsByTrack.get(track)?.[slotIndex];
+        let srcNode = sourceNodeLabel ? nodeByLabel.get(sourceNodeLabel) : undefined;
+        if (!existingClip && srcNode) {
+          existingClip = baseTimeline.clips.find((c) => c.sourceNodeId === srcNode!.id);
+        }
+        const takes = srcNode?.data.takeHistory;
+        const activeIdx = srcNode?.data.activeTakeIndex;
+        const activeTake =
+          Array.isArray(takes) && typeof activeIdx === 'number' && activeIdx >= 0 && activeIdx < takes.length
+            ? takes[activeIdx]
+            : undefined;
+        const latestAsset = activeTake?.outputAssets?.[0] ?? srcNode?.data.outputAssets?.[0];
+        const rulePatch: Partial<EditorTimelineClip> = {
+          ...(typeof rawRule.startSec === 'number' ? { startSec: rawRule.startSec } : {}),
+          ...(typeof rawRule.durationSec === 'number' ? { durationSec: rawRule.durationSec } : {}),
+          ...(typeof rawRule.trimStartSec === 'number' ? { trimStartSec: rawRule.trimStartSec } : {}),
+          ...(typeof rawRule.trimEndSec === 'number' ? { trimEndSec: rawRule.trimEndSec } : {}),
+          ...(typeof rawRule.speed === 'number' ? { speed: rawRule.speed } : {}),
+          ...(typeof rawRule.preservePitch === 'boolean' ? { preservePitch: rawRule.preservePitch } : {}),
+          ...(typeof rawRule.zoom === 'number' ? { zoom: rawRule.zoom } : {}),
+          ...(typeof rawRule.zoomEnd === 'number' ? { zoomEnd: rawRule.zoomEnd } : {}),
+          ...(typeof rawRule.zoomEasing === 'string' ? { zoomEasing: rawRule.zoomEasing as EditorZoomEasing } : {}),
+          ...(Array.isArray(rawRule.zoomKeyframes) ? { zoomKeyframes: rawRule.zoomKeyframes as EditorZoomKeyframe[] } : {}),
+          ...(typeof rawRule.cropX === 'number' ? { cropX: rawRule.cropX } : {}),
+          ...(typeof rawRule.cropY === 'number' ? { cropY: rawRule.cropY } : {}),
+          ...(typeof rawRule.freezeEndSec === 'number' ? { freezeEndSec: rawRule.freezeEndSec } : {}),
+          ...(typeof rawRule.fadeInSec === 'number' ? { fadeInSec: rawRule.fadeInSec } : {}),
+          ...(typeof rawRule.fadeOutSec === 'number' ? { fadeOutSec: rawRule.fadeOutSec } : {}),
+          ...(typeof rawRule.highpassHz === 'number' ? { highpassHz: rawRule.highpassHz } : {}),
+          ...(typeof rawRule.volume === 'number' ? { volume: rawRule.volume } : {}),
+          ...(Array.isArray(rawRule.volumeKeyframes) ? { volumeKeyframes: rawRule.volumeKeyframes as EditorVolumeKeyframe[] } : {}),
+          ...(typeof rawRule.muted === 'boolean' ? { muted: rawRule.muted } : {}),
+          ...(typeof rawRule.brightness === 'number' ? { brightness: rawRule.brightness } : {}),
+          ...(typeof rawRule.contrast === 'number' ? { contrast: rawRule.contrast } : {}),
+          ...(typeof rawRule.saturation === 'number' ? { saturation: rawRule.saturation } : {}),
+          ...(typeof rawRule.filterPreset === 'string' ? { filterPreset: rawRule.filterPreset as EditorTimelineClip['filterPreset'] } : {}),
+          ...(typeof rawRule.transitionIn === 'string' ? { transitionIn: rawRule.transitionIn as EditorTimelineClip['transitionIn'] } : {}),
+          ...(typeof rawRule.transitionDurationSec === 'number' ? { transitionDurationSec: rawRule.transitionDurationSec } : {}),
+        };
+        if (existingClip) {
+          const next = {
+            ...nextClipMap.get(existingClip.id)!,
+            ...rulePatch,
+            ...(latestAsset?.relativePath ? { assetPath: latestAsset.relativePath } : {}),
+          };
+          nextClipMap.set(existingClip.id, next);
+          matched.push({ track, slotIndex, clipId: next.id, assetPath: next.assetPath });
+        } else if (srcNode && latestAsset?.relativePath) {
+          const id = `preset-${randomUUID().slice(0, 8)}`;
+          const kind: EditorTimelineClip['kind'] =
+            track === 'video' ? (srcNode.type === 'image' ? 'image' : 'video') : 'audio';
+          const created: EditorTimelineClip = {
+            id,
+            label: typeof rawRule.label === 'string' ? rawRule.label : srcNode.data.label,
+            track,
+            kind,
+            assetPath: latestAsset.relativePath,
+            sourceNodeId: srcNode.id,
+            startSec: typeof rawRule.startSec === 'number' ? rawRule.startSec : 0,
+            durationSec: typeof rawRule.durationSec === 'number' ? rawRule.durationSec : (latestAsset.durationSec ?? 3),
+            ...rulePatch,
+          };
+          nextClipMap.set(id, created);
+          matched.push({ track, slotIndex, clipId: id, assetPath: created.assetPath });
+        } else {
+          unmatched.push({ track, slotIndex, sourceNodeLabel });
+        }
+      }
+
+      const nextTimeline: EditorTimelineState = {
+        ...baseTimeline,
+        ...(args.preset.aspectRatio !== undefined ? { aspectRatio: args.preset.aspectRatio } : {}),
+        ...(args.preset.fps !== undefined ? { fps: args.preset.fps } : {}),
+        ...(args.preset.resolution !== undefined ? { resolution: args.preset.resolution } : {}),
+        ...(args.preset.keepClipAudio !== undefined ? { keepClipAudio: args.preset.keepClipAudio } : {}),
+        ...(args.preset.burnSubtitles !== undefined ? { burnSubtitles: args.preset.burnSubtitles } : {}),
+        ...(args.preset.duckBgm !== undefined ? { duckBgm: args.preset.duckBgm } : {}),
+        ...(args.preset.duckOptions !== undefined ? { duckOptions: args.preset.duckOptions as EditorDuckOptions } : {}),
+        ...(args.preset.loudnorm !== undefined ? { loudnorm: args.preset.loudnorm } : {}),
+        ...(args.preset.subtitleLanguage !== undefined ? { subtitleLanguage: args.preset.subtitleLanguage } : {}),
+        ...(args.preset.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.preset.defaultSubtitleStyle } : {}),
+        clips: [...nextClipMap.values()],
+      };
+
+      if (args.dryRun) {
+        return {
+          dryRun: true,
+          canvasId: previewCanvas.id,
+          nodeId: targetNode.id,
+          matched,
+          unmatched,
+          timeline: nextTimeline,
+        };
+      }
+
+      const { canvas, meta: node } = await deps.projectStore.mutateCanvas<CanvasNode>(
+        projectId,
+        previewCanvas.id,
+        async (current) => {
+          const idx = current.nodes.findIndex((n) => n.id === targetNode.id);
+          if (idx < 0) throw new Error(`Editor node not found: ${targetNode.id}`);
+          const existing = current.nodes[idx]!;
+          const updatedNode: CanvasNode = {
+            ...existing,
+            data: {
+              ...existing.data,
+              editorTimeline: nextTimeline,
+              aspectRatio: nextTimeline.aspectRatio,
+              resolution: nextTimeline.resolution,
+              fps: nextTimeline.fps,
+            },
+          };
+          const nodes = [...current.nodes];
+          nodes[idx] = updatedNode;
+          return { patch: { nodes }, meta: updatedNode };
+        },
+        expectedRevision ? { expectedRevision } : undefined,
+      );
+      reportCanvasCommit(deps, canvas, node);
+      return {
+        dryRun: false,
+        canvasId: canvas.id,
+        canvasRevision: canvas.revision,
+        nodeId: node.id,
+        matched,
+        unmatched,
         timeline: nextTimeline,
       };
     },
@@ -3840,6 +4311,9 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_stitch_video: 'export',
   opentv_editor_get_timeline: 'canvas',
   opentv_editor_update_timeline: 'canvas',
+  opentv_editor_analyze_audio: 'asset',
+  opentv_editor_export_preset: 'canvas',
+  opentv_editor_apply_preset: 'canvas',
   opentv_export_project: 'export',
   opentv_list_templates: 'export',
   opentv_instantiate_template: 'export',

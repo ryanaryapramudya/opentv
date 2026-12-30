@@ -1893,6 +1893,7 @@ export async function createServer(
           fps: effectiveFps,
           keepClipAudio: effectiveKeepClipAudio,
           duckBgm: timeline?.duckBgm,
+          duckOptions: timeline?.duckOptions,
           loudnorm: timeline?.loudnorm,
           subtitleLanguage: timeline?.subtitleLanguage,
           subtitlesSrt: timeline && useEditorCaptions && timeline.subtitles?.length ? undefined : resolvedSrt,

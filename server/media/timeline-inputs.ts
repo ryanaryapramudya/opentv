@@ -31,10 +31,15 @@ export async function resolveTimelineInputs(
       trimEndSec: cl.trimEndSec,
       durationSec: cl.durationSec,
       speed: cl.speed,
+      preservePitch: cl.preservePitch,
       zoom: cl.zoom,
       zoomEnd: cl.zoomEnd,
+      zoomEasing: cl.zoomEasing,
+      zoomKeyframes: cl.zoomKeyframes,
       cropX: cl.cropX,
       cropY: cl.cropY,
+      freezeEndSec: cl.freezeEndSec,
+      highpassHz: cl.highpassHz,
       volume: cl.volume,
       muted: cl.muted,
       brightness: cl.brightness,
@@ -58,9 +63,12 @@ export async function resolveTimelineInputs(
       trimStartSec: cl.trimStartSec,
       durationSec: cl.durationSec,
       speed: cl.speed,
+      preservePitch: cl.preservePitch,
       fadeInSec: cl.fadeInSec,
       fadeOutSec: cl.fadeOutSec,
+      highpassHz: cl.highpassHz,
       volume: cl.volume ?? (role === 'bgm' ? 0.25 : 1.0),
+      volumeKeyframes: cl.volumeKeyframes,
     });
   }
 
