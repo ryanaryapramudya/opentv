@@ -405,6 +405,7 @@ export interface EditorTimelineState {
   loudnorm?: boolean;
   autoColorMatch?: boolean;
   audioCrossfadeSec?: number;
+  lutPath?: string;
   subtitleLanguage?: string;
   lastRenderedAssetPath?: string;
 }

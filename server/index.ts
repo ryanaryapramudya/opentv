@@ -1897,6 +1897,7 @@ export async function createServer(
           loudnorm: timeline?.loudnorm,
           autoColorMatch: timeline?.autoColorMatch,
           audioCrossfadeSec: timeline?.audioCrossfadeSec,
+          lutPath: timeline?.lutPath ? await store.resolveAssetAbsolutePath(projectId, timeline.lutPath) : undefined,
           subtitleLanguage: timeline?.subtitleLanguage,
           subtitlesSrt: timeline && useEditorCaptions && timeline.subtitles?.length ? undefined : resolvedSrt,
           burnSubtitles: body.burnSubtitles,

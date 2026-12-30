@@ -47,6 +47,8 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 - **`scripts/editor-ai/analyze_lip_activity.py`** — MediaPipe Tasks API (`FaceLandmarker`, model `~3.6 MB`), mendeteksi `speakingWindows[]` (*Mouth Aspect Ratio* + delta bibir) dan `suggestedCrop` (`cropX`, `cropY`).
 - **`scripts/editor-ai/transcribe_words.py`** — `faster-whisper` (`CPU int8`, `vad_filter=True`, `word_timestamps=True`). Audio di-decode lewat FFmpeg bawaan OpenTV ke array `float32` sehingga bebas konflik `PyAV`.
 
+- **Persepsi & Polish Tambahan (Fase 3C):** `fitToWindows` otomatis di `opentv_editor_update_timeline` (set `startSec` + `speed` Keep Pitch ke target window dalam batas aman `minSpeed`/`maxSpeed` + laporan `overflowSec`/warning), generator ambience prosedural `opentv_editor_generate_ambience` (tanpa download model), dan dukungan **3D LUT `.cube` / `.3dl`** (`lutPath` via FFmpeg `lut3d`).
+
 ---
 
 ## Tool MCP Editor
@@ -58,6 +60,7 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 | `opentv_editor_analyze_audio` | Profil energi RMS PCM lokal (onset, jeda, `speechWindows`) |
 | `opentv_editor_detect_lips` | Deteksi bukaan bibir visual & `suggestedCrop` (MediaPipe) |
 | `opentv_editor_transcribe_words` | Transkripsi per kata + `subtitleItems` karaoke (faster-whisper) |
+| `opentv_editor_generate_ambience` | Buat bed ambience stereo WAV loopable (`outdoor-breeze`, `city-distant`, `room-tone`) |
 | `opentv_editor_export_preset` | Ekspor resep timeline bebas path file |
 | `opentv_editor_apply_preset` | Terapkan resep timeline ke canvas/proyek cabang (mendukung `dryRun`) |
 | `opentv_stitch_video` | Render MP4 final / tes parsial dengan seluruh opsi Fase 1–3A.5 |

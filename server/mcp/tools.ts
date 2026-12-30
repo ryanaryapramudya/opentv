@@ -2841,6 +2841,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       loudnorm: z.boolean().optional(),
       autoColorMatch: z.boolean().optional(),
       audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
+      lutPath: z.string().min(1).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
       rangeStartSec: z.number().nonnegative().optional(),
       rangeEndSec: z.number().positive().optional(),
@@ -2989,6 +2990,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           loudnorm: args.loudnorm,
           autoColorMatch: args.autoColorMatch,
           audioCrossfadeSec: args.audioCrossfadeSec,
+          lutPath: args.lutPath
+            ? await deps.projectStore.resolveAssetAbsolutePath(project.id, String(args.lutPath))
+            : undefined,
           subtitleLanguage: args.subtitleLanguage,
           rangeStartSec: args.rangeStartSec,
           rangeEndSec: args.rangeEndSec,
@@ -3099,6 +3103,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       loudnorm: z.boolean().optional(),
       autoColorMatch: z.boolean().optional(),
       audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
+      lutPath: z.string().min(1).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
       defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
       clips: z
@@ -3220,6 +3225,17 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       minSilenceSec: z.number().min(0.05).max(5).optional(),
       silencePaddingSec: z.number().min(0).max(0.5).optional(),
       autoAlignAudio: z.boolean().optional(),
+      fitToWindows: z
+        .array(
+          z.object({
+            clipId: z.string().min(1),
+            startSec: z.number().nonnegative(),
+            endSec: z.number().positive(),
+            minSpeed: z.number().min(0.5).max(1.5).optional(),
+            maxSpeed: z.number().min(0.8).max(2.0).optional(),
+          }),
+        )
+        .optional(),
       syncFromNodes: z.boolean().optional(),
       dryRun: z.boolean().optional(),
     },
@@ -3252,6 +3268,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         syncedNodes: [] as Array<{ clipId: string; sourceNodeId: string; fromAssetPath: string; toAssetPath: string }>,
         trimmed: [] as Array<{ clipId: string; label: string; removedHeadSec: number; removedTailSec: number; trimStartSec: number; trimEndSec: number; durationSec: number }>,
         aligned: [] as Array<{ clipId: string; label: string; fromStartSec: number; toStartSec: number }>,
+        fitted: [] as Array<{ clipId: string; label: string; targetStartSec: number; targetEndSec: number; sourceDurSec: number; appliedSpeed: number; resultingDurSec: number; overflowSec: number; warning?: string }>,
       };
 
       if (args.syncFromNodes) {
@@ -3323,6 +3340,64 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         nextClips = updated;
       }
 
+      if (Array.isArray(args.fitToWindows) && args.fitToWindows.length > 0) {
+        const fitMap = new Map(
+          (args.fitToWindows as Array<{ clipId: string; startSec: number; endSec: number; minSpeed?: number; maxSpeed?: number }>).map(
+            (w) => [w.clipId, w],
+          ),
+        );
+        const fittedClips: EditorTimelineClip[] = [];
+        for (const clip of nextClips) {
+          const rule = fitMap.get(clip.id);
+          if (!rule || rule.endSec <= rule.startSec) {
+            fittedClips.push(clip);
+            continue;
+          }
+          const winDur = Math.max(0.1, rule.endSec - rule.startSec);
+          let srcDur: number;
+          if (clip.trimEndSec !== undefined && clip.trimStartSec !== undefined && clip.trimEndSec > clip.trimStartSec) {
+            srcDur = clip.trimEndSec - clip.trimStartSec;
+          } else if (clip.sourceDurationSec && clip.sourceDurationSec > 0) {
+            srcDur = Math.max(0.1, clip.sourceDurationSec - (clip.trimStartSec ?? 0));
+          } else {
+            const absPath = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
+            const probe = await ffmpegMedia.probeMedia(absPath, deps.signal);
+            srcDur = Math.max(0.1, (probe.durationSec || clip.durationSec) - (clip.trimStartSec ?? 0));
+          }
+          const minSp = Math.max(0.5, Math.min(1.5, rule.minSpeed ?? 0.85));
+          const maxSp = Math.max(minSp, Math.min(2.0, rule.maxSpeed ?? 1.45));
+          const idealSpeed = srcDur / winDur;
+          const appliedSpeed = Number(Math.max(minSp, Math.min(maxSp, idealSpeed)).toFixed(3));
+          const resultingDur = Number((srcDur / appliedSpeed).toFixed(3));
+          const overflowSec = Number((resultingDur - winDur).toFixed(3));
+          const warning =
+            overflowSec > 0.08
+              ? `Clip still exceeds window by ${overflowSec}s at ${appliedSpeed}x; consider trimming, B-roll cutaway, or slowing down video.`
+              : overflowSec < -0.5 && idealSpeed < minSp
+                ? `Clip ends ${Math.abs(overflowSec).toFixed(2)}s early at ${appliedSpeed}x.`
+                : undefined;
+          changes.fitted.push({
+            clipId: clip.id,
+            label: clip.label,
+            targetStartSec: rule.startSec,
+            targetEndSec: rule.endSec,
+            sourceDurSec: Number(srcDur.toFixed(3)),
+            appliedSpeed,
+            resultingDurSec: resultingDur,
+            overflowSec,
+            ...(warning ? { warning } : {}),
+          });
+          fittedClips.push({
+            ...clip,
+            startSec: rule.startSec,
+            speed: appliedSpeed,
+            preservePitch: true,
+            durationSec: resultingDur,
+          });
+        }
+        nextClips = fittedClips;
+      }
+
       if (args.autoAlignAudio) {
         const videoClips = nextClips.filter((c) => c.track === 'video').sort((a, b) => a.startSec - b.startSec);
         const audioClips = nextClips.filter((c) => c.track !== 'video');
@@ -3377,6 +3452,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.loudnorm !== undefined ? { loudnorm: args.loudnorm } : {}),
         ...(args.autoColorMatch !== undefined ? { autoColorMatch: args.autoColorMatch } : {}),
         ...(args.audioCrossfadeSec !== undefined ? { audioCrossfadeSec: args.audioCrossfadeSec } : {}),
+        ...(args.lutPath !== undefined ? { lutPath: args.lutPath } : {}),
         ...(args.subtitleLanguage !== undefined ? { subtitleLanguage: args.subtitleLanguage } : {}),
         ...(args.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.defaultSubtitleStyle } : {}),
         clips: nextClips,
@@ -3518,6 +3594,46 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         signal: deps.signal,
       });
       return { ...res };
+    },
+  },
+  {
+    name: 'opentv_editor_generate_ambience',
+    title: 'Generate Procedural Ambience Bed',
+    description:
+      'Generate a loopable, royalty-free stereo ambience WAV (outdoor-breeze, city-distant, or room-tone) locally via FFmpeg so muted video timelines never sound dead, and register it in assets/audio/.',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      preset: z.enum(['outdoor-breeze', 'city-distant', 'room-tone']).optional(),
+      durationSec: z.number().min(1).max(300).optional(),
+      amplitude: z.number().min(0.01).max(1).optional(),
+      outputFilename: z.string().optional(),
+    },
+    handler: async (args, deps) => {
+      const project = await deps.projectStore.getProject(String(args.projectId));
+      const preset = (args.preset ?? 'outdoor-breeze') as 'outdoor-breeze' | 'city-distant' | 'room-tone';
+      const rawName = args.outputFilename
+        ? sanitizeFilename(String(args.outputFilename))
+        : `ambience-${preset}-${randomUUID().slice(0, 6)}.wav`;
+      const filename = rawName.toLowerCase().endsWith('.wav') ? rawName : `${rawName}.wav`;
+      const relativePath = `assets/audio/${filename}`;
+      const absOut = path.join(project.rootDir, relativePath);
+      const gen = await ffmpegMedia.generateAmbienceAudio(absOut, {
+        preset,
+        durationSec: args.durationSec,
+        amplitude: args.amplitude,
+        signal: deps.signal,
+      });
+      const asset = await deps.projectStore.registerExistingAsset(project.id, relativePath, {
+        kind: 'audio',
+        category: 'audio',
+        role: 'bgm',
+        canvasId: args.canvasId,
+        source: 'generated',
+        durationSec: gen.durationSec,
+      });
+      emitEvent({ type: 'assets:updated', projectId: project.id, canvasId: args.canvasId, payload: { asset } });
+      return { asset, ambience: gen };
     },
   },
   {
@@ -4471,6 +4587,7 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_editor_analyze_audio: 'asset',
   opentv_editor_detect_lips: 'asset',
   opentv_editor_transcribe_words: 'asset',
+  opentv_editor_generate_ambience: 'asset',
   opentv_editor_export_preset: 'canvas',
   opentv_editor_apply_preset: 'canvas',
   opentv_export_project: 'export',

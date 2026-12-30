@@ -160,6 +160,8 @@ export interface StitchOptions {
   autoColorMatch?: boolean;
   /** Smooth sync-safe fade-in/out duration (seconds) across clip audio cuts. */
   audioCrossfadeSec?: number;
+  /** Optional absolute path to a .cube or .3dl 3D LUT file for color grading. */
+  lutPath?: string;
   /** ISO-639 language code for muxed mov_text subtitles (e.g. 'id', 'ind', 'en', 'zh'). */
   subtitleLanguage?: string;
   /** Optional partial range preview render (in seconds). */
@@ -254,7 +256,7 @@ export async function buildEditorSrt(
       const file = path.resolve(clip.path);
       let probe = sourceProbes.get(file);
       if (!probe) {
-        try {
+  try {
           probe = await ffmpegMedia.probeMedia(file, signal);
         } catch {
           // A transient failure here must not mask cancellation or skip the renderer's own checks.
@@ -989,6 +991,70 @@ function resolveFilterPreset(preset?: string): string | null {
   }
 }
 
+export type AmbiencePreset = 'outdoor-breeze' | 'city-distant' | 'room-tone';
+
+export async function generateAmbienceAudio(
+  outputPath: string,
+  options: {
+    preset?: AmbiencePreset;
+    durationSec?: number;
+    amplitude?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<{ outputPath: string; preset: AmbiencePreset; durationSec: number; sizeBytes: number }> {
+  options.signal?.throwIfAborted();
+  const { ffmpeg } = await resolveMediaBinaries();
+  if (!ffmpeg) {
+    throw new Error('ffmpeg binary not found; set FFMPEG_PATH or install ffmpeg');
+  }
+  const preset: AmbiencePreset =
+    options.preset === 'city-distant' || options.preset === 'room-tone'
+      ? options.preset
+      : 'outdoor-breeze';
+  const durationSec = Number.isFinite(options.durationSec)
+    ? Math.max(1, Math.min(300, options.durationSec!))
+    : 15;
+  const ampScale = Number.isFinite(options.amplitude)
+    ? Math.max(0.01, Math.min(1, options.amplitude!))
+    : preset === 'room-tone'
+      ? 0.04
+      : preset === 'city-distant'
+        ? 0.2
+        : 0.16;
+
+  let sourceExpr = `anoisesrc=color=pink:amplitude=${ampScale.toFixed(3)}:r=44100:d=${durationSec.toFixed(3)}`;
+  let afChain = `highpass=f=120,lowpass=f=900,tremolo=f=0.22:d=0.45`;
+  if (preset === 'city-distant') {
+    sourceExpr = `anoisesrc=color=brown:amplitude=${ampScale.toFixed(3)}:r=44100:d=${durationSec.toFixed(3)}`;
+    afChain = `highpass=f=60,lowpass=f=450,tremolo=f=0.10:d=0.25`;
+  } else if (preset === 'room-tone') {
+    sourceExpr = `anoisesrc=color=pink:amplitude=${ampScale.toFixed(3)}:r=44100:d=${durationSec.toFixed(3)}`;
+    afChain = `highpass=f=80,lowpass=f=1800`;
+  }
+  const fade = Math.min(0.5, durationSec / 6);
+  const fullAf = `${afChain},afade=t=in:st=0:d=${fade.toFixed(3)},afade=t=out:st=${Math.max(0, durationSec - fade).toFixed(3)}:d=${fade.toFixed(3)}`;
+
+  const absOut = path.resolve(outputPath);
+  await mkdir(path.dirname(absOut), { recursive: true });
+  await runFfmpeg(
+    ffmpeg,
+    ['-y', '-f', 'lavfi', '-i', sourceExpr, '-af', fullAf, '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', absOut],
+    60_000,
+    options.signal,
+  );
+  const probe = await probeMedia(absOut, options.signal);
+  return {
+    outputPath: absOut,
+    preset,
+    durationSec: Number((probe.durationSec || durationSec).toFixed(3)),
+    sizeBytes: probe.sizeBytes ?? 0,
+  };
+}
+
+function escapeFfmpegFilterPath(filePath: string): string {
+  return filePath.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'");
+}
+
 function buildClipVideoFilter(
   clip: StitchClipInput,
   width: number,
@@ -997,6 +1063,7 @@ function buildClipVideoFilter(
   speed: number,
   frames?: number,
   clipDurationSec?: number,
+  lutPath?: string,
 ): string {
   const parts: string[] = [
     // FFmpeg 7.1 can drop the last frame when scale precedes fps.
@@ -1087,6 +1154,9 @@ function buildClipVideoFilter(
   if (sVal !== 1) {
     parts.push(`hue=s=${sVal.toFixed(3)}`);
   }
+  if (lutPath) {
+    parts.push(`lut3d=file='${escapeFfmpegFilterPath(lutPath)}'`);
+  }
   return [...parts, 'format=yuv420p'].join(',');
 }
 
@@ -1124,6 +1194,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
   let keepBackup = false;
 
   try {
+    const lutPath = options.lutPath && existsSync(options.lutPath) ? path.resolve(options.lutPath) : undefined;
     const normalizedPaths: string[] = [];
     let trimSeconds = 0;
     const colorMatchRef =
@@ -1157,7 +1228,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
 
       if (isImage) {
         const segDur = Math.max(0.5, clip.durationSec ?? 3);
-        const imageVf = buildClipVideoFilter(clip, width, height, fps, 1, undefined, segDur);
+        const imageVf = buildClipVideoFilter(clip, width, height, fps, 1, undefined, segDur, lutPath);
         await encode([
           '-y',
           '-loop',
@@ -1302,7 +1373,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       const effectiveClipDur = Number.isFinite(seconds) && seconds > 0
         ? seconds
         : Math.max(0.2, (effectiveSourceProbe.durationSec || 5) / effectiveClipSpeed);
-      const vf = buildClipVideoFilter(clip, width, height, fps, effectiveClipSpeed, frames, effectiveClipDur);
+      const vf = buildClipVideoFilter(clip, width, height, fps, effectiveClipSpeed, frames, effectiveClipDur, lutPath);
       if (!useOriginalAudio) {
         const silentDur = frames ? effectiveTotalSec : Math.max(0.5, (requested ?? (effectiveSourceProbe.durationSec || 5) / effectiveClipSpeed) + freezeEndSec);
         args.push('-f', 'lavfi', '-t', String(silentDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
@@ -1373,7 +1444,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
     let xfadeSucceeded = false;
 
     if (hasTransitions) {
-      try {
+  try {
         const xfadeArgs = ['-y'];
         const filterSteps: string[] = [];
         const videos: string[] = [];
@@ -1807,7 +1878,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
           options.signal, options.subtitlesSrt?.trim() ? undefined : options.subtitles);
         currentVideoPath = subPath;
       } else {
-        try {
+  try {
           await encode([
             '-y',
             '-i',
@@ -1925,7 +1996,7 @@ export async function alignSequentialAudioTracks(
       if (IMAGE_EXTENSIONS.has(ext)) {
         dur = 3;
       } else {
-        try {
+  try {
           const probe = await probeMedia(clip.path, signal);
           const rawDur = probe.durationSec > 0 ? probe.durationSec : 5;
           dur = Math.max(0.2, rawDur - Math.max(0, clip.trimStartSec ?? 0)) / clipSpeed;
@@ -1988,7 +2059,7 @@ export async function alignSequentialAudioTracks(
     if (track.durationSec !== undefined && track.durationSec > 0) {
       rawAudioDur = track.durationSec;
     } else {
-      try {
+  try {
         const probe = await probeMedia(track.path, signal);
         if (probe.durationSec > 0) {
           rawAudioDur = Math.max(0.2, probe.durationSec - Math.max(0, track.trimStartSec ?? 0));
@@ -2104,7 +2175,7 @@ export async function detectRemakeShots(
   const cutPoints: number[] = [];
 
   if (ffmpeg) {
-    try {
+  try {
       const { stderr } = await execFileAsync(
         ffmpeg,
         [
@@ -2209,7 +2280,7 @@ export async function extractShotAssets(
   let fullAudioPath: string | null = null;
   if (hasAudio) {
     const candidateMp3 = path.join(absOutDir, 'full-audio.mp3');
-    try {
+  try {
       await runFfmpeg(ffmpeg, [
         '-y',
         '-i',
@@ -2228,7 +2299,7 @@ export async function extractShotAssets(
       }
     } catch {
       const candidateM4a = path.join(absOutDir, 'full-audio.m4a');
-      try {
+  try {
         await runFfmpeg(ffmpeg, [
           '-y',
           '-i',
@@ -2262,7 +2333,7 @@ export async function extractShotAssets(
     const clipPath = path.join(absOutDir, `orig-clip-${tag}.mp4`);
 
     // 1. Mid-frame JPEG extraction with start-frame fallback near EOF.
-    try {
+  try {
       await runFfmpeg(ffmpeg, [
         '-y',
         '-ss',
@@ -2326,7 +2397,7 @@ export async function extractShotAssets(
     let audioPath: string | null = null;
     if (hasAudio) {
       const candidateShotMp3 = path.join(absOutDir, `orig-audio-${tag}.mp3`);
-      try {
+  try {
         await runFfmpeg(ffmpeg, [
           '-y',
           '-ss',
@@ -2577,6 +2648,7 @@ export const ffmpegMedia = {
   alignSequentialAudioTracks,
   detectAudioActiveRange,
   analyzeAudioActivity,
+  generateAmbienceAudio,
   buildSrtFromCues,
   buildSrtFromShots,
   detectRemakeShots,
