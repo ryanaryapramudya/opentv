@@ -320,6 +320,19 @@ export interface EditorDuckOptions {
   makeup?: number;
 }
 
+export interface EditorTimeRange {
+  startSec: number;
+  endSec: number;
+}
+
+export interface EditorSpeedSegment {
+  startSec: number;
+  endSec: number;
+  speed: number;
+}
+
+export type EditorOverlaySlideFrom = 'none' | 'left' | 'right' | 'top' | 'bottom';
+
 export interface EditorTimelineClip {
   id: string;
   label: string;
@@ -332,6 +345,7 @@ export interface EditorTimelineClip {
   trimStartSec?: number;
   trimEndSec?: number;
   speed?: number;
+  speedSegments?: EditorSpeedSegment[];
   preservePitch?: boolean;
   zoom?: number;
   zoomEnd?: number;
@@ -343,6 +357,9 @@ export interface EditorTimelineClip {
   fadeInSec?: number;
   fadeOutSec?: number;
   highpassHz?: number;
+  denoise?: boolean;
+  vocalEq?: boolean;
+  muteRanges?: EditorTimeRange[];
   volume?: number;
   volumeKeyframes?: EditorVolumeKeyframe[];
   muted?: boolean;
@@ -367,6 +384,9 @@ export interface EditorOverlayItem {
   y?: number;
   scale?: number;
   opacity?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  slideFrom?: EditorOverlaySlideFrom;
   sourceProjectId?: string;
 }
 
@@ -383,6 +403,8 @@ export interface EditorTimelineState {
   duckBgm?: boolean;
   duckOptions?: EditorDuckOptions;
   loudnorm?: boolean;
+  autoColorMatch?: boolean;
+  audioCrossfadeSec?: number;
   subtitleLanguage?: string;
   lastRenderedAssetPath?: string;
 }

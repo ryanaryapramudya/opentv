@@ -31,6 +31,7 @@ export async function resolveTimelineInputs(
       trimEndSec: cl.trimEndSec,
       durationSec: cl.durationSec,
       speed: cl.speed,
+      speedSegments: cl.speedSegments,
       preservePitch: cl.preservePitch,
       zoom: cl.zoom,
       zoomEnd: cl.zoomEnd,
@@ -40,6 +41,9 @@ export async function resolveTimelineInputs(
       cropY: cl.cropY,
       freezeEndSec: cl.freezeEndSec,
       highpassHz: cl.highpassHz,
+      denoise: cl.denoise,
+      vocalEq: cl.vocalEq,
+      muteRanges: cl.muteRanges,
       volume: cl.volume,
       muted: cl.muted,
       brightness: cl.brightness,
@@ -67,6 +71,9 @@ export async function resolveTimelineInputs(
       fadeInSec: cl.fadeInSec,
       fadeOutSec: cl.fadeOutSec,
       highpassHz: cl.highpassHz,
+      denoise: cl.denoise,
+      vocalEq: cl.vocalEq,
+      muteRanges: cl.muteRanges,
       volume: cl.volume ?? (role === 'bgm' ? 0.25 : 1.0),
       volumeKeyframes: cl.volumeKeyframes,
     });
@@ -84,6 +91,9 @@ export async function resolveTimelineInputs(
       y: ov.y,
       scale: ov.scale,
       opacity: ov.opacity,
+      fadeInSec: ov.fadeInSec,
+      fadeOutSec: ov.fadeOutSec,
+      slideFrom: ov.slideFrom,
     });
   }
 

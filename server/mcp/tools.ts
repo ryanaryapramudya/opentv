@@ -38,6 +38,9 @@ import type {
   EditorTimelineClip,
   EditorTimelineState,
   EditorDuckOptions,
+  EditorOverlaySlideFrom,
+  EditorSpeedSegment,
+  EditorTimeRange,
   EditorVolumeKeyframe,
   EditorZoomEasing,
   EditorZoomKeyframe,
@@ -2699,6 +2702,15 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             trimEndSec: z.number().positive().optional(),
             durationSec: z.number().positive().optional(),
             speed: z.number().min(0.5).max(2).optional(),
+            speedSegments: z
+              .array(
+                z.object({
+                  startSec: z.number().nonnegative(),
+                  endSec: z.number().positive(),
+                  speed: z.number().min(0.5).max(2),
+                }),
+              )
+              .optional(),
             preservePitch: z.boolean().optional(),
             zoom: z.number().min(1).max(3).optional(),
             zoomEnd: z.number().min(1).max(3).optional(),
@@ -2718,6 +2730,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             cropY: z.number().min(0).max(1).optional(),
             freezeEndSec: z.number().nonnegative().max(10).optional(),
             highpassHz: z.number().min(20).max(500).optional(),
+            denoise: z.boolean().optional(),
+            vocalEq: z.boolean().optional(),
+            muteRanges: z
+              .array(
+                z.object({
+                  startSec: z.number().nonnegative(),
+                  endSec: z.number().positive(),
+                }),
+              )
+              .optional(),
             volume: z.number().nonnegative().max(4).optional(),
             muted: z.boolean().optional(),
           }),
@@ -2730,12 +2752,23 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             role: z.enum(['voiceover', 'bgm', 'sfx']).optional(),
             startSec: z.number().nonnegative().optional(),
             trimStartSec: z.number().nonnegative().optional(),
+            trimEndSec: z.number().positive().optional(),
             durationSec: z.number().positive().optional(),
             speed: z.number().min(0.5).max(2).optional(),
             preservePitch: z.boolean().optional(),
             fadeInSec: z.number().nonnegative().max(10).optional(),
             fadeOutSec: z.number().nonnegative().max(10).optional(),
             highpassHz: z.number().min(20).max(500).optional(),
+            denoise: z.boolean().optional(),
+            vocalEq: z.boolean().optional(),
+            muteRanges: z
+              .array(
+                z.object({
+                  startSec: z.number().nonnegative(),
+                  endSec: z.number().positive(),
+                }),
+              )
+              .optional(),
             autoTrimSilence: z.boolean().optional(),
             volume: z.number().nonnegative().max(4).optional(),
             volumeKeyframes: z
@@ -2760,6 +2793,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             y: z.number().min(0).max(1).optional(),
             scale: z.number().min(0.05).max(1).optional(),
             opacity: z.number().min(0).max(1).optional(),
+            fadeInSec: z.number().nonnegative().max(5).optional(),
+            fadeOutSec: z.number().nonnegative().max(5).optional(),
+            slideFrom: z.enum(['none', 'left', 'right', 'top', 'bottom']).optional(),
           }),
         )
         .optional(),
@@ -2799,6 +2835,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         })
         .optional(),
       loudnorm: z.boolean().optional(),
+      autoColorMatch: z.boolean().optional(),
+      audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
       rangeStartSec: z.number().nonnegative().optional(),
       rangeEndSec: z.number().positive().optional(),
@@ -2816,6 +2854,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             trimEndSec?: number;
             durationSec?: number;
             speed?: number;
+            speedSegments?: EditorSpeedSegment[];
             preservePitch?: boolean;
             zoom?: number;
             zoomEnd?: number;
@@ -2825,6 +2864,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             cropY?: number;
             freezeEndSec?: number;
             highpassHz?: number;
+            denoise?: boolean;
+            vocalEq?: boolean;
+            muteRanges?: EditorTimeRange[];
             volume?: number;
             muted?: boolean;
           }>)
@@ -2842,12 +2884,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
               role?: 'voiceover' | 'bgm' | 'sfx';
               startSec?: number;
               trimStartSec?: number;
+              trimEndSec?: number;
               durationSec?: number;
               speed?: number;
               preservePitch?: boolean;
               fadeInSec?: number;
               fadeOutSec?: number;
               highpassHz?: number;
+              denoise?: boolean;
+              vocalEq?: boolean;
+              muteRanges?: EditorTimeRange[];
               autoTrimSilence?: boolean;
               volume?: number;
               volumeKeyframes?: EditorVolumeKeyframe[];
@@ -2872,6 +2918,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
               y?: number;
               scale?: number;
               opacity?: number;
+              fadeInSec?: number;
+              fadeOutSec?: number;
+              slideFrom?: EditorOverlaySlideFrom;
             }>).map(async (ov) => ({
               ...ov,
               path: await deps.projectStore.resolveAssetAbsolutePath(project.id, ov.path),
@@ -2934,6 +2983,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           duckBgm: args.duckBgm,
           duckOptions: args.duckOptions as EditorDuckOptions | undefined,
           loudnorm: args.loudnorm,
+          autoColorMatch: args.autoColorMatch,
+          audioCrossfadeSec: args.audioCrossfadeSec,
           subtitleLanguage: args.subtitleLanguage,
           rangeStartSec: args.rangeStartSec,
           rangeEndSec: args.rangeEndSec,
@@ -3042,6 +3093,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         })
         .optional(),
       loudnorm: z.boolean().optional(),
+      autoColorMatch: z.boolean().optional(),
+      audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
       defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
       clips: z
@@ -3058,6 +3111,15 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             trimStartSec: z.number().nonnegative().optional(),
             trimEndSec: z.number().positive().optional(),
             speed: z.number().min(0.5).max(2).optional(),
+            speedSegments: z
+              .array(
+                z.object({
+                  startSec: z.number().nonnegative(),
+                  endSec: z.number().positive(),
+                  speed: z.number().min(0.5).max(2),
+                }),
+              )
+              .optional(),
             preservePitch: z.boolean().optional(),
             zoom: z.number().min(1).max(3).optional(),
             zoomEnd: z.number().min(1).max(3).optional(),
@@ -3079,6 +3141,16 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             fadeInSec: z.number().nonnegative().max(10).optional(),
             fadeOutSec: z.number().nonnegative().max(10).optional(),
             highpassHz: z.number().min(20).max(500).optional(),
+            denoise: z.boolean().optional(),
+            vocalEq: z.boolean().optional(),
+            muteRanges: z
+              .array(
+                z.object({
+                  startSec: z.number().nonnegative(),
+                  endSec: z.number().positive(),
+                }),
+              )
+              .optional(),
             volume: z.number().nonnegative().max(4).optional(),
             volumeKeyframes: z
               .array(
@@ -3132,6 +3204,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             y: z.number().min(0).max(1).optional(),
             scale: z.number().min(0.05).max(1).optional(),
             opacity: z.number().min(0).max(1).optional(),
+            fadeInSec: z.number().nonnegative().max(5).optional(),
+            fadeOutSec: z.number().nonnegative().max(5).optional(),
+            slideFrom: z.enum(['none', 'left', 'right', 'top', 'bottom']).optional(),
             sourceProjectId: z.string().optional(),
           }),
         )
@@ -3296,6 +3371,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.duckBgm !== undefined ? { duckBgm: args.duckBgm } : {}),
         ...(args.duckOptions !== undefined ? { duckOptions: args.duckOptions as EditorDuckOptions } : {}),
         ...(args.loudnorm !== undefined ? { loudnorm: args.loudnorm } : {}),
+        ...(args.autoColorMatch !== undefined ? { autoColorMatch: args.autoColorMatch } : {}),
+        ...(args.audioCrossfadeSec !== undefined ? { audioCrossfadeSec: args.audioCrossfadeSec } : {}),
         ...(args.subtitleLanguage !== undefined ? { subtitleLanguage: args.subtitleLanguage } : {}),
         ...(args.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.defaultSubtitleStyle } : {}),
         clips: nextClips,
@@ -3416,6 +3493,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           trimStartSec: c.trimStartSec,
           trimEndSec: c.trimEndSec,
           speed: c.speed,
+          speedSegments: c.speedSegments,
           preservePitch: c.preservePitch,
           zoom: c.zoom,
           zoomEnd: c.zoomEnd,
@@ -3427,6 +3505,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           fadeInSec: c.fadeInSec,
           fadeOutSec: c.fadeOutSec,
           highpassHz: c.highpassHz,
+          denoise: c.denoise,
+          vocalEq: c.vocalEq,
+          muteRanges: c.muteRanges,
           volume: c.volume,
           volumeKeyframes: c.volumeKeyframes,
           muted: c.muted,
@@ -3448,6 +3529,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         duckBgm: t.duckBgm,
         duckOptions: t.duckOptions,
         loudnorm: t.loudnorm,
+        autoColorMatch: t.autoColorMatch,
+        audioCrossfadeSec: t.audioCrossfadeSec,
         subtitleLanguage: t.subtitleLanguage,
         defaultSubtitleStyle: t.defaultSubtitleStyle,
         clipRules,
@@ -3483,6 +3566,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           })
           .optional(),
         loudnorm: z.boolean().optional(),
+        autoColorMatch: z.boolean().optional(),
+        audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
         subtitleLanguage: z.string().min(2).max(16).optional(),
         defaultSubtitleStyle: z.enum(['classic', 'cinema', 'vivid', 'karaoke']).optional(),
         clipRules: z.array(z.record(z.string(), z.unknown())),
@@ -3543,6 +3628,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           ...(typeof rawRule.trimStartSec === 'number' ? { trimStartSec: rawRule.trimStartSec } : {}),
           ...(typeof rawRule.trimEndSec === 'number' ? { trimEndSec: rawRule.trimEndSec } : {}),
           ...(typeof rawRule.speed === 'number' ? { speed: rawRule.speed } : {}),
+          ...(Array.isArray(rawRule.speedSegments) ? { speedSegments: rawRule.speedSegments as EditorSpeedSegment[] } : {}),
           ...(typeof rawRule.preservePitch === 'boolean' ? { preservePitch: rawRule.preservePitch } : {}),
           ...(typeof rawRule.zoom === 'number' ? { zoom: rawRule.zoom } : {}),
           ...(typeof rawRule.zoomEnd === 'number' ? { zoomEnd: rawRule.zoomEnd } : {}),
@@ -3554,6 +3640,9 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           ...(typeof rawRule.fadeInSec === 'number' ? { fadeInSec: rawRule.fadeInSec } : {}),
           ...(typeof rawRule.fadeOutSec === 'number' ? { fadeOutSec: rawRule.fadeOutSec } : {}),
           ...(typeof rawRule.highpassHz === 'number' ? { highpassHz: rawRule.highpassHz } : {}),
+          ...(typeof rawRule.denoise === 'boolean' ? { denoise: rawRule.denoise } : {}),
+          ...(typeof rawRule.vocalEq === 'boolean' ? { vocalEq: rawRule.vocalEq } : {}),
+          ...(Array.isArray(rawRule.muteRanges) ? { muteRanges: rawRule.muteRanges as EditorTimeRange[] } : {}),
           ...(typeof rawRule.volume === 'number' ? { volume: rawRule.volume } : {}),
           ...(Array.isArray(rawRule.volumeKeyframes) ? { volumeKeyframes: rawRule.volumeKeyframes as EditorVolumeKeyframe[] } : {}),
           ...(typeof rawRule.muted === 'boolean' ? { muted: rawRule.muted } : {}),
@@ -3604,6 +3693,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.preset.duckBgm !== undefined ? { duckBgm: args.preset.duckBgm } : {}),
         ...(args.preset.duckOptions !== undefined ? { duckOptions: args.preset.duckOptions as EditorDuckOptions } : {}),
         ...(args.preset.loudnorm !== undefined ? { loudnorm: args.preset.loudnorm } : {}),
+        ...(args.preset.autoColorMatch !== undefined ? { autoColorMatch: args.preset.autoColorMatch } : {}),
+        ...(args.preset.audioCrossfadeSec !== undefined ? { audioCrossfadeSec: args.preset.audioCrossfadeSec } : {}),
         ...(args.preset.subtitleLanguage !== undefined ? { subtitleLanguage: args.preset.subtitleLanguage } : {}),
         ...(args.preset.defaultSubtitleStyle !== undefined ? { defaultSubtitleStyle: args.preset.defaultSubtitleStyle } : {}),
         clips: [...nextClipMap.values()],
