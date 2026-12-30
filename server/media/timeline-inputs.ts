@@ -65,6 +65,7 @@ export async function resolveTimelineInputs(
       role,
       startSec: cl.startSec,
       trimStartSec: cl.trimStartSec,
+      trimEndSec: cl.trimEndSec,
       durationSec: cl.durationSec,
       speed: cl.speed,
       preservePitch: cl.preservePitch,

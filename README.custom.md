@@ -49,6 +49,11 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 
 - **Persepsi & Polish Tambahan (Fase 3C):** `fitToWindows` otomatis di `opentv_editor_update_timeline` (set `startSec` + `speed` Keep Pitch ke target window dalam batas aman `minSpeed`/`maxSpeed` + laporan `overflowSec`/warning), generator ambience prosedural `opentv_editor_generate_ambience` (tanpa download model), dan dukungan **3D LUT `.cube` / `.3dl`** (`lutPath` via FFmpeg `lut3d`).
 
+- **Fix akurasi audio/QA/DP (dari render produksi 70,3 detik `V2 Final Stitch`):**
+  - `server/media/ffmpeg.ts` & `server/media/timeline-inputs.ts`: meneruskan `trimEndSec` dan memprioritaskan `trimEndSec - trimStartSec` (atau `durationSec * speed` bila `trimEndSec` kosong) pada `atrim` sebelum `atempo`, sehingga ekor kalimat VO yang dipercepat (`speed > 1.0`) tidak pernah terpotong.
+  - `server/media/editor-qa.ts`: `voOverlaps` menghitung durasi tayang efektif `(trimEndSec - trimStartSec) / speed` agar bebas false-positive overlap.
+  - `server/media/editor-ai.ts`: `tokenSimilarity` menggabungkan F1 + Jaccard dengan penalti mismatch kata/digit angka (mencegah frasa mirip seperti *"delapan menit"* tertukar dengan *"enam puluh delapan menit"*).
+
 ### 6. Automasi Penuh & UI Parity (`#1–#9`)
 - **#1 Script-aware `opentv_editor_auto_match`** — transkripsi video 1× via Whisper + *monotonic DP alignment* (`alignExpectedTextsToWindows`) memakai `expectedText`, sehingga 1 bunyi noise/napas tidak menggeser stem berikutnya; fallback aman ke urutan multi-speaker lip/RMS.
 - **#2 Centroid Face Tracker (`analyze_lip_activity.py`)** — melacak wajah lintas frame berdasarkan jarak centroid (`trackId: speaker-0, ...`) dan mengeluarkan `facePath[]` (`{ t, trackId, cropX, cropY }`).

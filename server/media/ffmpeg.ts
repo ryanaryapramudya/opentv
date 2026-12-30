@@ -1751,13 +1751,19 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         const delayMs = Math.max(0, Math.round((track.startSec ?? 0) * 1000));
         const label = `[a${inputIndex}]`;
 
+        const trackSpeed =
+          track.speed !== undefined && Number.isFinite(track.speed)
+            ? Math.max(0.5, Math.min(2.0, track.speed))
+            : 1;
         let effectiveTrimStart =
           track.trimStartSec !== undefined && track.trimStartSec > 0 ? track.trimStartSec : undefined;
+        // atrim executes BEFORE atempo, so source trim duration must be in raw source seconds:
+        // prefer trimEndSec - trimStartSec; otherwise treat durationSec as timeline duration and scale by speed.
         let effectiveTrimDur =
-          track.durationSec !== undefined && track.durationSec > 0
-            ? track.durationSec
-            : track.trimEndSec !== undefined && track.trimEndSec > (effectiveTrimStart ?? 0)
-              ? Math.max(0.1, track.trimEndSec - (effectiveTrimStart ?? 0))
+          track.trimEndSec !== undefined && track.trimEndSec > (effectiveTrimStart ?? 0)
+            ? Math.max(0.1, track.trimEndSec - (effectiveTrimStart ?? 0))
+            : track.durationSec !== undefined && track.durationSec > 0
+              ? track.durationSec * trackSpeed
               : undefined;
         if (track.autoTrimSilence && effectiveTrimStart === undefined && effectiveTrimDur === undefined) {
           const active = await detectAudioActiveRange(absTrackPath, { signal: options.signal });
@@ -1782,10 +1788,6 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
           vocalEq: track.vocalEq,
           muteRanges: track.muteRanges,
         });
-        const trackSpeed =
-          track.speed !== undefined && Number.isFinite(track.speed)
-            ? Math.max(0.5, Math.min(2.0, track.speed))
-            : 1;
         if (trackSpeed !== 1) {
           if (track.preservePitch === false) {
             chain.push(`asetrate=${Math.round(44100 * trackSpeed)},aresample=44100`);
@@ -2261,7 +2263,9 @@ export async function alignSequentialAudioTracks(
         ? Math.max(0.5, Math.min(2.0, track.speed))
         : 1;
     let rawAudioDur = 3;
-    if (track.durationSec !== undefined && track.durationSec > 0) {
+    if (track.trimEndSec !== undefined && track.trimEndSec > (track.trimStartSec ?? 0)) {
+      rawAudioDur = track.trimEndSec - (track.trimStartSec ?? 0);
+    } else if (track.durationSec !== undefined && track.durationSec > 0) {
       rawAudioDur = track.durationSec;
     } else {
   try {

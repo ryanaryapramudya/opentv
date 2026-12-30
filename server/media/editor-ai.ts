@@ -55,23 +55,50 @@ export function normalizeMatchTokens(text: string): string[] {
     .filter((w) => w.length > 0);
 }
 
+const NUMBER_WORDS = new Set([
+  'nol', 'kosong', 'satu', 'se', 'dua', 'tiga', 'empat', 'lima', 'enam', 'tujuh', 'delapan', 'sembilan',
+  'sepuluh', 'sebelas', 'belas', 'puluh', 'ratus', 'ribu', 'juta',
+  'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+  'ten', 'eleven', 'twelve', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety', 'hundred', 'thousand',
+]);
+
+function isNumericToken(tok: string): boolean {
+  return /^\d+$/.test(tok) || NUMBER_WORDS.has(tok);
+}
+
 export function tokenSimilarity(a: string, b: string): number {
   const ta = normalizeMatchTokens(a);
   const tb = normalizeMatchTokens(b);
   if (ta.length === 0 || tb.length === 0) return 0;
+  const setA = new Set(ta);
   const setB = new Set(tb);
   let hits = 0;
   for (const tok of ta) {
     if (setB.has(tok)) hits += 1;
   }
   const recall = hits / ta.length;
-  const setA = new Set(ta);
   let precisionHits = 0;
   for (const tok of tb) {
     if (setA.has(tok)) precisionHits += 1;
   }
   const precision = precisionHits / tb.length;
-  return recall + precision > 0 ? (2 * recall * precision) / (recall + precision) : 0;
+  const f1 = recall + precision > 0 ? (2 * recall * precision) / (recall + precision) : 0;
+  const unionSize = new Set([...ta, ...tb]).size;
+  const intersectionSize = [...setA].filter((tok) => setB.has(tok)).length;
+  const jaccard = unionSize > 0 ? intersectionSize / unionSize : 0;
+  let score = 0.55 * f1 + 0.45 * jaccard;
+  // Penalize unmatched number words/digits so "delapan menit" does not collide with "enam puluh delapan menit".
+  let numMismatch = 0;
+  for (const tok of setA) {
+    if (isNumericToken(tok) && !setB.has(tok)) numMismatch += 1;
+  }
+  for (const tok of setB) {
+    if (isNumericToken(tok) && !setA.has(tok)) numMismatch += 1;
+  }
+  if (numMismatch > 0) {
+    score *= Math.pow(0.65, numMismatch);
+  }
+  return score;
 }
 
 /** Monotonic DP alignment matching expected script lines to candidate transcript windows. */

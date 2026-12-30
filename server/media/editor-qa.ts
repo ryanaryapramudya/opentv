@@ -126,19 +126,26 @@ export async function runEditorQaCheck(
   const integratedLufs = iMatches.length > 0 ? Number(iMatches[iMatches.length - 1]![1]) : null;
   const truePeakDbtp = pMatches.length > 0 ? Number(pMatches[pMatches.length - 1]![1]) : null;
 
-  // Check VO timeline overlaps
+  // Check VO timeline overlaps using speed-adjusted effective playback duration
   const voOverlaps: QaVoOverlap[] = [];
   if (options.timeline) {
+    const clipPlayDur = (c: EditorTimelineState['clips'][number]): number => {
+      const sp = c.speed !== undefined && Number.isFinite(c.speed) ? Math.max(0.5, Math.min(2, c.speed)) : 1;
+      if (c.trimEndSec !== undefined && c.trimEndSec > (c.trimStartSec ?? 0)) {
+        return (c.trimEndSec - (c.trimStartSec ?? 0)) / sp;
+      }
+      return c.durationSec;
+    };
     const voClips = options.timeline.clips
       .filter((c) => c.track === 'audio-vo' && !c.muted)
       .sort((a, b) => a.startSec - b.startSec);
     for (let i = 0; i < voClips.length; i++) {
       const a = voClips[i]!;
-      const aEnd = a.startSec + a.durationSec;
+      const aEnd = a.startSec + clipPlayDur(a);
       for (let j = i + 1; j < voClips.length; j++) {
         const b = voClips[j]!;
         if (b.startSec >= aEnd - 0.02) break;
-        const ovEnd = Math.min(aEnd, b.startSec + b.durationSec);
+        const ovEnd = Math.min(aEnd, b.startSec + clipPlayDur(b));
         voOverlaps.push({
           firstClipId: a.id,
           firstLabel: a.label,
