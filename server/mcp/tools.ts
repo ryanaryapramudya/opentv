@@ -3207,6 +3207,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             contrast: z.number().min(0).max(3).optional(),
             saturation: z.number().min(0).max(3).optional(),
             filterPreset: z.enum(['none', 'cinema', 'noir', 'warm', 'cool', 'vivid']).optional(),
+            sceneGroup: z.string().min(1).max(64).optional(),
             transitionIn: z.enum(['none', 'fade', 'dissolve', 'wipeleft', 'wiperight', 'slideleft']).optional(),
             transitionDurationSec: z.number().nonnegative().max(3).optional(),
             sourceNodeId: z.string().optional(),
@@ -3254,6 +3255,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         )
         .optional(),
       autoTrimSilence: z.boolean().optional(),
+      autoTrimFrozenEnds: z.boolean().optional(),
+      maxFrozenTrimSec: z.number().min(0.1).max(1.5).optional(),
       silenceNoiseDb: z.number().min(-70).max(-10).optional(),
       minSilenceSec: z.number().min(0.05).max(5).optional(),
       silencePaddingSec: z.number().min(0).max(0.5).optional(),
@@ -3308,6 +3311,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       const changes = {
         syncedNodes: [] as Array<{ clipId: string; sourceNodeId: string; fromAssetPath: string; toAssetPath: string }>,
         trimmed: [] as Array<{ clipId: string; label: string; removedHeadSec: number; removedTailSec: number; trimStartSec: number; trimEndSec: number; durationSec: number }>,
+        frozenTrimmed: [] as Array<{ clipId: string; label: string; headTrimSec: number; tailTrimSec: number; trimStartSec: number; trimEndSec: number; durationSec: number }>,
         jumpCut: [] as Array<{ clipId: string; label: string; originalDurSec: number; partsCreated: number; removedSec: number }>,
         skipped: [] as Array<{ clipId: string; label: string; reason: string }>,
         aligned: [] as Array<{ clipId: string; label: string; fromStartSec: number; toStartSec: number }>,
@@ -3451,6 +3455,63 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           updated.push(clip);
         }
         nextClips = updated;
+      }
+
+      if (args.autoTrimFrozenEnds) {
+        const videoTrack = nextClips.filter((c) => c.track === 'video').sort((a, b) => a.startSec - b.startSec);
+        const otherTrack = nextClips.filter((c) => c.track !== 'video');
+        let videoCursor = 0;
+        let didTrimAny = false;
+        const nextVideos: EditorTimelineClip[] = [];
+        for (const clip of videoTrack) {
+          if (clip.kind !== 'video' || (clip.speedSegments && clip.speedSegments.length > 0)) {
+            nextVideos.push(didTrimAny ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didTrimAny ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          if (clip.trimStartSec !== undefined || clip.trimEndSec !== undefined) {
+            changes.skipped.push({ clipId: clip.id, label: clip.label, reason: 'manual_trim_present' });
+            nextVideos.push(didTrimAny ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+            videoCursor = (didTrimAny ? videoCursor : clip.startSec) + clip.durationSec;
+            continue;
+          }
+          const absPath = await deps.projectStore.resolveAssetAbsolutePath(clip.sourceProjectId || projectId, clip.assetPath);
+          const fz = await ffmpegMedia.detectFrozenVideoEnds(absPath, {
+            maxTrimSec: args.maxFrozenTrimSec ?? 0.8,
+            signal: deps.signal,
+          });
+          if (fz.trimmed && fz.sourceDurationSec - fz.headTrimSec - fz.tailTrimSec >= 0.6) {
+            didTrimAny = true;
+            const sp = clip.speed !== undefined && Number.isFinite(clip.speed) ? Math.max(0.5, Math.min(2, clip.speed)) : 1;
+            const nextTrimStart = fz.headTrimSec;
+            const nextTrimEnd = Number((fz.sourceDurationSec - fz.tailTrimSec).toFixed(3));
+            const nextDur = Math.max(0.4, Number(((nextTrimEnd - nextTrimStart) / sp).toFixed(3)));
+            nextVideos.push({
+              ...clip,
+              startSec: Number(videoCursor.toFixed(3)),
+              sourceDurationSec: fz.sourceDurationSec,
+              trimStartSec: nextTrimStart,
+              trimEndSec: nextTrimEnd,
+              durationSec: nextDur,
+            });
+            changes.frozenTrimmed.push({
+              clipId: clip.id,
+              label: clip.label,
+              headTrimSec: fz.headTrimSec,
+              tailTrimSec: fz.tailTrimSec,
+              trimStartSec: nextTrimStart,
+              trimEndSec: nextTrimEnd,
+              durationSec: nextDur,
+            });
+            videoCursor += nextDur;
+            continue;
+          }
+          nextVideos.push(didTrimAny ? { ...clip, startSec: Number(videoCursor.toFixed(3)) } : clip);
+          videoCursor = (didTrimAny ? videoCursor : clip.startSec) + clip.durationSec;
+        }
+        if (didTrimAny) {
+          nextClips = [...nextVideos, ...otherTrack];
+        }
       }
 
       if (args.autoJumpCut) {
@@ -4335,6 +4396,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       syncFromNodes: z.boolean().optional(),
       forceSyncNodes: z.boolean().optional(),
       autoTrimSilence: z.boolean().optional(),
+      autoTrimFrozenEnds: z.boolean().optional(),
+      maxFrozenTrimSec: z.number().min(0.1).max(1.5).optional(),
       autoJumpCut: z.boolean().optional(),
       maxJumpCutRemoveRatio: z.number().min(0.1).max(0.95).optional(),
       autoAlignAudio: z.boolean().optional(),
@@ -4371,6 +4434,8 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           syncFromNodes: args.syncFromNodes !== false,
           forceSyncNodes: args.forceSyncNodes === true,
           autoTrimSilence: args.autoTrimSilence !== false,
+          autoTrimFrozenEnds: args.autoTrimFrozenEnds === true,
+          maxFrozenTrimSec: args.maxFrozenTrimSec,
           autoJumpCut: args.autoJumpCut === true,
           maxJumpCutRemoveRatio: args.maxJumpCutRemoveRatio,
           fitToWindows: args.fitToWindows,
@@ -4447,6 +4512,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
             contrast: c.contrast,
             saturation: c.saturation,
             filterPreset: c.filterPreset,
+            sceneGroup: c.sceneGroup,
             transitionIn: c.transitionIn,
             transitionDurationSec: c.transitionDurationSec,
           })),
@@ -4810,6 +4876,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           contrast: c.contrast,
           saturation: c.saturation,
           filterPreset: c.filterPreset,
+          sceneGroup: c.sceneGroup,
           transitionIn: c.transitionIn,
           transitionDurationSec: c.transitionDurationSec,
         };
@@ -4947,6 +5014,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           ...(typeof rawRule.contrast === 'number' ? { contrast: rawRule.contrast } : {}),
           ...(typeof rawRule.saturation === 'number' ? { saturation: rawRule.saturation } : {}),
           ...(typeof rawRule.filterPreset === 'string' ? { filterPreset: rawRule.filterPreset as EditorTimelineClip['filterPreset'] } : {}),
+          ...(typeof rawRule.sceneGroup === 'string' ? { sceneGroup: rawRule.sceneGroup } : {}),
           ...(typeof rawRule.transitionIn === 'string' ? { transitionIn: rawRule.transitionIn as EditorTimelineClip['transitionIn'] } : {}),
           ...(typeof rawRule.transitionDurationSec === 'number' ? { transitionDurationSec: rawRule.transitionDurationSec } : {}),
         };

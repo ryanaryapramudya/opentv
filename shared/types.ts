@@ -367,6 +367,7 @@ export interface EditorTimelineClip {
   contrast?: number;
   saturation?: number;
   filterPreset?: EditorFilterPreset;
+  sceneGroup?: string;
   transitionIn?: EditorTransitionType;
   transitionDurationSec?: number;
   sourceNodeId?: string;

@@ -112,6 +112,7 @@ const inputShape = {
   connectToNodeId: id.optional(),
   connectTargetHandle: z.enum(['first_frame', 'last_frame', 'ref_image']).optional(),
   createNextVideoNode: z.boolean().optional(),
+  copyMasterRefs: z.boolean().optional(),
   nextVideoPrompt: z.string().optional(),
   expectedRevision: id.optional(),
 };
@@ -157,6 +158,7 @@ export const extractFrameTool = {
         nodes.push(imageNode);
         let createdVideoNodeId: string | undefined;
         let createdEdgeId: string | undefined;
+        let copiedRefCount = 0;
 
         if (args.connectToNodeId) {
           const targetNode = nodes.find(n => n.id === args.connectToNodeId);
@@ -204,11 +206,36 @@ export const extractFrameTool = {
             sourceHandle: 'out_image',
             targetHandle: 'first_frame',
           });
+          if (source && args.copyMasterRefs !== false) {
+            const nodeMap = new Map(nodes.map(n => [n.id, n]));
+            const incomingRefs = current.edges.filter(
+              e => e.target === source.id && (e.targetHandle === 'ref_image' || !e.targetHandle),
+            );
+            for (const refEdge of incomingRefs) {
+              const refNode = nodeMap.get(refEdge.source);
+              if (!refNode || refNode.type !== 'image' || refNode.id === imageNode.id) continue;
+              const isExtracted = refNode.data.takeHistory?.[0]?.modelId === 'local:extracted-frame';
+              if (isExtracted) continue;
+              const dup = edges.some(
+                e => e.source === refNode.id && e.target === nextVideoId && e.targetHandle === 'ref_image',
+              );
+              if (!dup) {
+                edges.push({
+                  id: 'edge-' + randomUUID(),
+                  source: refNode.id,
+                  target: nextVideoId,
+                  sourceHandle: refEdge.sourceHandle ?? 'out_image',
+                  targetHandle: 'ref_image',
+                });
+                copiedRefCount += 1;
+              }
+            }
+          }
         }
 
         return {
           patch: { nodes, edges },
-          meta: { createdNodeId: imageNode.id, createdVideoNodeId, createdEdgeId },
+          meta: { createdNodeId: imageNode.id, createdVideoNodeId, createdEdgeId, copiedRefCount },
         };
       }, {
         expectedRevision: revision,
@@ -225,6 +252,7 @@ export const extractFrameTool = {
         createdNodeId: meta.createdNodeId,
         ...(meta.createdVideoNodeId ? { createdVideoNodeId: meta.createdVideoNodeId } : {}),
         ...(meta.createdEdgeId ? { createdEdgeId: meta.createdEdgeId } : {}),
+        ...(meta.copiedRefCount > 0 ? { copiedRefCount: meta.copiedRefCount } : {}),
         canvasRevision: canvas.revision,
       };
     } catch (error) {

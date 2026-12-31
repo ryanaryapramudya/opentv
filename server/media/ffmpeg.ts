@@ -81,6 +81,7 @@ export interface StitchClipInput {
   contrast?: number;
   saturation?: number;
   filterPreset?: string;
+  sceneGroup?: string;
   transitionIn?: string;
   transitionDurationSec?: number;
 }
@@ -849,6 +850,80 @@ export async function analyzeAudioActivity(
   };
 }
 
+export async function detectFrozenVideoEnds(
+  filePath: string,
+  options: { noise?: number; minFreezeSec?: number; maxTrimSec?: number; signal?: AbortSignal } = {},
+): Promise<{
+  sourceDurationSec: number;
+  headTrimSec: number;
+  tailTrimSec: number;
+  trimmed: boolean;
+}> {
+  options.signal?.throwIfAborted();
+  const absPath = path.resolve(filePath);
+  const probe = await probeMedia(absPath, options.signal);
+  if (!probe.hasVideo || probe.durationSec < 1.0) {
+    return { sourceDurationSec: Math.max(0, probe.durationSec), headTrimSec: 0, tailTrimSec: 0, trimmed: false };
+  }
+  const { ffmpeg } = await resolveMediaBinaries();
+  if (!ffmpeg) {
+    return { sourceDurationSec: probe.durationSec, headTrimSec: 0, tailTrimSec: 0, trimmed: false };
+  }
+  const noise = Number.isFinite(options.noise) ? Math.max(0.0005, Math.min(0.05, options.noise!)) : 0.004;
+  const minFreeze = Number.isFinite(options.minFreezeSec) ? Math.max(0.12, Math.min(1.0, options.minFreezeSec!)) : 0.2;
+  const maxTrim = Number.isFinite(options.maxTrimSec) ? Math.max(0.1, Math.min(1.5, options.maxTrimSec!)) : 0.8;
+
+  let stderr = '';
+  try {
+    const res = await execFileAsync(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-nostats',
+        '-i', absPath,
+        '-an',
+        '-vf', `scale=160:-2,freezedetect=n=${noise}:d=${minFreeze}`,
+        '-f', 'null',
+        '-',
+      ],
+      { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, signal: options.signal },
+    );
+    stderr = res.stderr ?? '';
+  } catch {
+    // fail-open: return no trim if freezedetect fails
+    return { sourceDurationSec: probe.durationSec, headTrimSec: 0, tailTrimSec: 0, trimmed: false };
+  }
+
+  const starts = [...stderr.matchAll(/freeze_start:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+  const ends = [...stderr.matchAll(/freeze_end:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+  let headTrimSec = 0;
+  let tailTrimSec = 0;
+  if (starts.length > 0 && starts[0]! <= 0.12) {
+    const headEnd = ends[0] ?? 0;
+    if (headEnd > 0.12) {
+      headTrimSec = Number(Math.min(maxTrim, Math.max(0, headEnd - 0.04)).toFixed(3));
+    }
+  }
+  const lastStart = starts.length > 0 ? starts[starts.length - 1]! : undefined;
+  const lastEnd = ends.length >= starts.length ? ends[starts.length - 1] : undefined;
+  if (lastStart !== undefined && lastStart > headTrimSec + 0.5 && (lastEnd === undefined || lastEnd >= probe.durationSec - 0.12)) {
+    const tailLen = probe.durationSec - lastStart;
+    if (tailLen > 0.12) {
+      tailTrimSec = Number(Math.min(maxTrim, Math.max(0, tailLen - 0.04)).toFixed(3));
+    }
+  }
+  // Never trim more than 35% of a short clip
+  if (headTrimSec + tailTrimSec > probe.durationSec * 0.35) {
+    return { sourceDurationSec: Number(probe.durationSec.toFixed(3)), headTrimSec: 0, tailTrimSec: 0, trimmed: false };
+  }
+  return {
+    sourceDurationSec: Number(probe.durationSec.toFixed(3)),
+    headTrimSec,
+    tailTrimSec,
+    trimmed: headTrimSec > 0 || tailTrimSec > 0,
+  };
+}
+
 export interface BeatGridResult {
   sourceDurationSec: number;
   bpm: number | null;
@@ -1355,8 +1430,10 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
     const lutPath = options.lutPath && existsSync(options.lutPath) ? path.resolve(options.lutPath) : undefined;
     const normalizedPaths: string[] = [];
     let trimSeconds = 0;
-    const colorMatchRef =
-      options.autoColorMatch && options.clips.length > 1
+    const hasSceneGroups = options.clips.some((c) => Boolean(c.sceneGroup?.trim()));
+    const sceneRefByGroup = new Map<string, Awaited<ReturnType<typeof measureClipColorStats>>>();
+    const colorMatchGlobalRef =
+      options.autoColorMatch && !hasSceneGroups && options.clips.length > 1
         ? await measureClipColorStats(
             ffmpeg,
             path.resolve(options.clips[0]!.path),
@@ -1372,7 +1449,26 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       options.onProgress?.(30 + Math.floor(45 * i / options.clips.length));
       let clip = options.clips[i];
       const absClipPath = path.resolve(clip.path);
-      if (colorMatchRef && i > 0 && clip.brightness === undefined && clip.saturation === undefined) {
+      let activeColorRef: Awaited<ReturnType<typeof measureClipColorStats>> = null;
+      let shouldMatchThisClip = false;
+      if (options.autoColorMatch && options.clips.length > 1) {
+        if (hasSceneGroups) {
+          const groupKey = clip.sceneGroup?.trim() || '__default__';
+          if (!sceneRefByGroup.has(groupKey)) {
+            sceneRefByGroup.set(
+              groupKey,
+              await measureClipColorStats(ffmpeg, absClipPath, clip.trimStartSec, clip.trimEndSec, options.signal),
+            );
+          } else {
+            activeColorRef = sceneRefByGroup.get(groupKey) ?? null;
+            shouldMatchThisClip = true;
+          }
+        } else if (i > 0) {
+          activeColorRef = colorMatchGlobalRef;
+          shouldMatchThisClip = true;
+        }
+      }
+      if (shouldMatchThisClip && activeColorRef && clip.brightness === undefined && clip.saturation === undefined) {
         const stats = await measureClipColorStats(
           ffmpeg,
           absClipPath,
@@ -1381,13 +1477,13 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
           options.signal,
         );
         if (stats) {
-          const bDelta = Math.max(-0.18, Math.min(0.18, (colorMatchRef.yavg - stats.yavg) / 255));
+          const bDelta = Math.max(-0.18, Math.min(0.18, (activeColorRef.yavg - stats.yavg) / 255));
           const sRatio =
-            stats.satavg > 2 && colorMatchRef.satavg > 2
-              ? Math.max(0.75, Math.min(1.35, colorMatchRef.satavg / stats.satavg))
+            stats.satavg > 2 && activeColorRef.satavg > 2
+              ? Math.max(0.75, Math.min(1.35, activeColorRef.satavg / stats.satavg))
               : 1;
-          const rs = Math.max(-0.08, Math.min(0.08, ((colorMatchRef.vavg - stats.vavg) / 128) * 0.5));
-          const bs = Math.max(-0.08, Math.min(0.08, ((colorMatchRef.uavg - stats.uavg) / 128) * 0.5));
+          const rs = Math.max(-0.08, Math.min(0.08, ((activeColorRef.vavg - stats.vavg) / 128) * 0.5));
+          const bs = Math.max(-0.08, Math.min(0.08, ((activeColorRef.uavg - stats.uavg) / 128) * 0.5));
           if (Math.abs(rs) > 0.008 || Math.abs(bs) > 0.008) {
             colorBalanceByIndex.set(i, `colorbalance=rm=${rs.toFixed(3)}:bm=${bs.toFixed(3)}`);
           }
@@ -2864,6 +2960,7 @@ export const ffmpegMedia = {
   alignSequentialAudioTracks,
   computeEffectiveClipDuration,
   detectAudioActiveRange,
+  detectFrozenVideoEnds,
   analyzeAudioActivity,
   analyzeBeatGrid,
   generateAmbienceAudio,

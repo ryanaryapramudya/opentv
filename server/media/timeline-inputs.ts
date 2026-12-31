@@ -50,6 +50,7 @@ export async function resolveTimelineInputs(
       contrast: cl.contrast,
       saturation: cl.saturation,
       filterPreset: cl.filterPreset,
+      sceneGroup: cl.sceneGroup,
       transitionIn: cl.transitionIn,
       transitionDurationSec: cl.transitionDurationSec,
     });

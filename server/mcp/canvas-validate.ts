@@ -423,6 +423,51 @@ export async function validateCanvasWorkflow(
     }
   }
 
+  // Warn when extracted last-frame chaining reaches >= 3 consecutive hops (high drift risk)
+  const driftNodeById = new Map(canvas.nodes.map((n) => [n.id, n]));
+  const driftIncoming = new Map<string, CanvasDocument['edges']>();
+  for (const e of canvas.edges) {
+    const list = driftIncoming.get(e.target) ?? [];
+    list.push(e);
+    driftIncoming.set(e.target, list);
+  }
+  const chainDepthMemo = new Map<string, number>();
+  const getLastFrameDepth = (videoId: string, visiting = new Set<string>()): number => {
+    if (chainDepthMemo.has(videoId)) return chainDepthMemo.get(videoId)!;
+    if (visiting.has(videoId)) return 0;
+    visiting.add(videoId);
+    let maxDepth = 0;
+    for (const e of driftIncoming.get(videoId) ?? []) {
+      if (e.targetHandle !== 'first_frame' && e.targetHandle !== 'last_frame') continue;
+      const imgNode = driftNodeById.get(e.source);
+      if (!imgNode || imgNode.type !== 'image') continue;
+      const frameSrc = imgNode.data.outputAssets?.[0]?.frameSource;
+      const isExtracted = imgNode.data.takeHistory?.[0]?.modelId === 'local:extracted-frame' || Boolean(frameSrc);
+      if (!isExtracted) continue;
+      const parentVideoId = frameSrc?.sourceNodeId;
+      const parentDepth = parentVideoId && driftNodeById.has(parentVideoId)
+        ? getLastFrameDepth(parentVideoId, visiting)
+        : 0;
+      maxDepth = Math.max(maxDepth, 1 + parentDepth);
+    }
+    visiting.delete(videoId);
+    chainDepthMemo.set(videoId, maxDepth);
+    return maxDepth;
+  };
+  for (const node of scopedNodes) {
+    if (node.type !== 'video') continue;
+    const depth = getLastFrameDepth(node.id);
+    if (depth >= 3) {
+      warnings.push({
+        severity: 'warning',
+        code: 'last_frame_drift_risk',
+        nodeId: node.id,
+        nodeType: node.type,
+        message: `Video node "${node.data.label?.trim() || node.id}" is ${depth} consecutive last-frame hops deep (high face/lighting drift risk). Reset to Master Anchor refs or insert a cutaway shot.`,
+      });
+    }
+  }
+
   return {
     valid: issues.length === 0,
     projectId: canvas.projectId,

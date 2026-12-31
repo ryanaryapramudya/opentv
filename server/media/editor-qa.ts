@@ -50,6 +50,19 @@ export interface QaTranscriptCheck {
   wordCount: number;
 }
 
+export interface QaSeamIssue {
+  fromClipId: string;
+  fromLabel: string;
+  toClipId: string;
+  toLabel: string;
+  cutSec: number;
+  deltaY: number;
+  chromaDelta: number;
+  sceneGroupChanged: boolean;
+  severity: 'warn' | 'info';
+  message: string;
+}
+
 export interface EditorQaResult {
   filePath: string;
   durationSec: number;
@@ -64,6 +77,7 @@ export interface EditorQaResult {
   voMedianDb: number | null;
   voLevelFlags: QaVoLevelItem[];
   tempoFlags: QaTempoFlag[];
+  seamIssues: QaSeamIssue[];
   blackFrames: QaInterval[];
   frozenFrames: QaInterval[];
   voOverlaps: QaVoOverlap[];
@@ -112,6 +126,40 @@ function medianNumber(values: ReadonlyArray<number>): number | null {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+async function probeFrameColorAt(
+  ffmpeg: string,
+  absPath: string,
+  atSec: number,
+  signal?: AbortSignal,
+): Promise<{ y: number; u: number; v: number } | null> {
+  try {
+    const res = await execFileAsync(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-v', 'error',
+        '-ss', Math.max(0, atSec).toFixed(3),
+        '-i', absPath,
+        '-frames:v', '1',
+        '-an',
+        '-vf', 'scale=160:-2,signalstats,metadata=print:file=-',
+        '-f', 'null',
+        '-',
+      ],
+      { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, signal },
+    );
+    const out = res.stdout ?? '';
+    const y = out.match(/lavfi\.signalstats\.YAVG=([0-9.]+)/)?.[1];
+    const u = out.match(/lavfi\.signalstats\.UAVG=([0-9.]+)/)?.[1];
+    const v = out.match(/lavfi\.signalstats\.VAVG=([0-9.]+)/)?.[1];
+    if (y === undefined || u === undefined || v === undefined) return null;
+    return { y: Number(y), u: Number(u), v: Number(v) };
+  } catch {
+    // fail-open: seam frame probe skipped when timestamp is unavailable
+    return null;
+  }
 }
 
 function parseRangeMatches(stderr: string, startRe: RegExp, endRe: RegExp): QaInterval[] {
@@ -211,6 +259,7 @@ export async function runEditorQaCheck(
   let voMedianDb: number | null = null;
   const voLevelFlags: QaVoLevelItem[] = [];
   const tempoFlags: QaTempoFlag[] = [];
+  const seamIssues: QaSeamIssue[] = [];
   let hasAmbienceBed = false;
 
   const clipPlayDur = (c: EditorTimelineState['clips'][number]): number => {
@@ -387,6 +436,54 @@ export async function runEditorQaCheck(
     }
   }
 
+  // Seam color/brightness jump check across consecutive video clip cuts
+  if (options.timeline && probe.hasVideo && probe.durationSec > 0.5) {
+    const vClips = options.timeline.clips
+      .filter((c) => c.track === 'video')
+      .sort((a, b) => a.startSec - b.startSec);
+    for (let i = 0; i < vClips.length - 1; i++) {
+      const a = vClips[i]!;
+      const b = vClips[i + 1]!;
+      const cutSec = b.startSec;
+      if (cutSec <= 0.15 || cutSec >= probe.durationSec - 0.15) continue;
+      const [before, after] = await Promise.all([
+        probeFrameColorAt(ffmpeg, absPath, Math.max(0, cutSec - 0.08), options.signal),
+        probeFrameColorAt(ffmpeg, absPath, Math.min(probe.durationSec - 0.05, cutSec + 0.08), options.signal),
+      ]);
+      if (!before || !after) continue;
+      const deltaY = Number((after.y - before.y).toFixed(1));
+      const chromaDelta = Number(Math.hypot(after.u - before.u, after.v - before.v).toFixed(1));
+      const sceneGroupChanged = Boolean(a.sceneGroup !== b.sceneGroup && (a.sceneGroup || b.sceneGroup));
+      if (!sceneGroupChanged && (Math.abs(deltaY) >= 22 || chromaDelta >= 12)) {
+        seamIssues.push({
+          fromClipId: a.id,
+          fromLabel: a.label,
+          toClipId: b.id,
+          toLabel: b.label,
+          cutSec: Number(cutSec.toFixed(2)),
+          deltaY,
+          chromaDelta,
+          sceneGroupChanged: false,
+          severity: 'warn',
+          message: `Seam "${a.label}" -> "${b.label}" at ${cutSec.toFixed(2)}s jumps (dY=${deltaY}, dChroma=${chromaDelta}). Enable autoColorMatch or add a cutaway.`,
+        });
+      } else if (sceneGroupChanged && (Math.abs(deltaY) >= 22 || chromaDelta >= 12)) {
+        seamIssues.push({
+          fromClipId: a.id,
+          fromLabel: a.label,
+          toClipId: b.id,
+          toLabel: b.label,
+          cutSec: Number(cutSec.toFixed(2)),
+          deltaY,
+          chromaDelta,
+          sceneGroupChanged: true,
+          severity: 'info',
+          message: `Scene change "${a.sceneGroup || 'default'}" -> "${b.sceneGroup || 'default'}" at ${cutSec.toFixed(2)}s (dY=${deltaY}, dChroma=${chromaDelta}).`,
+        });
+      }
+    }
+  }
+
   let contactSheetPath: string | undefined;
   if (options.contactSheetOutputPath && probe.hasVideo && probe.durationSec > 0) {
     const absSheet = path.resolve(options.contactSheetOutputPath);
@@ -449,6 +546,10 @@ export async function runEditorQaCheck(
       `${tempoFlags.length} voiceover clip(s) flagged for high tempo (>1.30x or >3.6 words/sec).`,
     );
   }
+  const seamWarns = seamIssues.filter((s) => s.severity === 'warn');
+  if (seamWarns.length > 0) {
+    warnings.push(`${seamWarns.length} cut seam(s) have large brightness/color jumps.`);
+  }
 
   return {
     filePath: absPath,
@@ -464,6 +565,7 @@ export async function runEditorQaCheck(
     voMedianDb,
     voLevelFlags,
     tempoFlags,
+    seamIssues,
     blackFrames,
     frozenFrames,
     voOverlaps,

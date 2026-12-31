@@ -58,7 +58,12 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
 - **Ekstrak Frame Cerdas & Auto-Wire Lanjut Shot (Canvas):**
   - `server/media/extract-frame.ts`: opsi `pickSharpestTail` (memindai `tailWindowSec` terakhir via FFmpeg `signalstats` + `blurdetect` untuk menghindari frame blur/gelap).
   - `server/projects/extract-frame.ts` (`opentv_extract_video_frame` + REST): tambah `connectToNodeId` (`connectTargetHandle: 'first_frame' | 'last_frame' | 'ref_image'`) dan `createNextVideoNode` (`nextVideoPrompt`) agar langsung menyambung frame terakhir Video 1 ke Video 2 di canvas yang sama.
-  - `web/src/components/canvas/extractFrame.ts`: tombol UI *Continue video from last frame* (`last_continue_video`) otomatis memakai `pickSharpestTail: true`.
+  - `web/src/components/canvas/extractFrame.ts`: tombol UI *Continue video from last frame* (`last_continue_video`) otomatis memakai `pickSharpestTail: true` dan menyalin referensi *Master Anchor* (`ref_image`).
+- **Paket A — Kontinuitas Video Panjang (`>15s`):**
+  - `server/projects/extract-frame.ts` & `web/src/components/canvas/extractFrame.ts`: `createNextVideoNode` otomatis menyalin kabel *Master Anchor* (`ref_image`, non-`extracted-frame`) dari Video 1 ke Video 2 (`copyMasterRefs` default `true`).
+  - `server/mcp/canvas-validate.ts`: warning non-blocking `last_frame_drift_risk` saat rantai `last_frame` mencapai `≥ 3` hop beruntun.
+  - `server/media/editor-qa.ts`: `seamIssues[]` mengukur lompatan terang/warna (`ΔYAVG`, `chromaDelta`) di setiap titik potong antar klip video (membedakan cut dalam scene vs ganti `sceneGroup`).
+  - `shared/types.ts`, `server/media/timeline-inputs.ts`, `server/media/ffmpeg.ts`: `sceneGroup` untuk `autoColorMatch` per adegan + `detectFrozenVideoEnds()` (`autoTrimFrozenEnds` di `update_timeline` & `auto_edit`).
 
 ### 6. Automasi Penuh & UI Parity (`#1–#9`)
 - **#1 Script-aware `opentv_editor_auto_match`** — transkripsi video 1× via Whisper + *monotonic DP alignment* (`alignExpectedTextsToWindows`) memakai `expectedText`, sehingga 1 bunyi noise/napas tidak menggeser stem berikutnya; fallback aman ke urutan multi-speaker lip/RMS.
