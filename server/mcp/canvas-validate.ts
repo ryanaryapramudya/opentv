@@ -27,6 +27,7 @@ import type {
 } from '../../shared/types.ts';
 import { parseWorkflowScope } from '../../shared/workflow-scope.ts';
 import { inspectCanvasMediaHealth } from '../media/validate-media.ts';
+import { countDialogueWords, inferMaxClipSec } from '../../shared/shot-planner.ts';
 import { normalizeCanvasMedia } from '../projects/account-models.ts';
 import { inputHealthKey } from '../projects/asset-paths.ts';
 import type { ProjectAccess } from '../projects/source-access.ts';
@@ -465,6 +466,32 @@ export async function validateCanvasWorkflow(
         nodeType: node.type,
         message: `Video node "${node.data.label?.trim() || node.id}" is ${depth} consecutive last-frame hops deep (high face/lighting drift risk). Reset to Master Anchor refs or insert a cutaway shot.`,
       });
+    }
+    const maxSec = canvas.modelPolicy?.maxClipSec ?? inferMaxClipSec(node.data.model ?? canvas.modelPolicy?.videoModel);
+    if (node.data.durationSec !== undefined && Number.isFinite(node.data.durationSec) && node.data.durationSec > maxSec) {
+      warnings.push({
+        severity: 'warning',
+        code: 'duration_exceeds_model_limit',
+        nodeId: node.id,
+        nodeType: node.type,
+        message: `Video node "${node.data.label?.trim() || node.id}" requests ${node.data.durationSec}s, exceeding the ${maxSec}s limit for "${node.data.model ?? canvas.modelPolicy?.videoModel ?? 'model'}". Split via opentv_plan_shots.`,
+      });
+    }
+    const dlg = node.data.dialogueText?.trim();
+    if (dlg) {
+      const words = countDialogueWords(dlg);
+      const effSec = Math.max(1, (node.data.durationSec ?? maxSec) - (canvas.modelPolicy?.headTailBufferSec ?? 0.9));
+      const maxWps = canvas.modelPolicy?.maxWordsPerSec ?? 3.2;
+      const wps = words / effSec;
+      if (wps > maxWps && words >= 6) {
+        warnings.push({
+          severity: 'warning',
+          code: 'dialogue_density_too_high',
+          nodeId: node.id,
+          nodeType: node.type,
+          message: `Video node "${node.data.label?.trim() || node.id}" has ${words} dialogue words in ~${effSec.toFixed(1)}s usable (${wps.toFixed(2)} wps > ${maxWps} wps). Split via opentv_plan_shots.`,
+        });
+      }
     }
   }
 

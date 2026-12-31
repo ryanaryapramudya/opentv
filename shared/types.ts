@@ -126,6 +126,27 @@ export interface ConsistencyLock {
   negativeLock?: string;
 }
 
+export interface CanvasModelPolicy {
+  videoModel?: string;
+  maxClipSec?: number;
+  targetMinClipSec?: number;
+  aspectRatio?: AspectRatio;
+  resolution?: string;
+  maxWordsPerSec?: number;
+  headTailBufferSec?: number;
+}
+
+export interface CanvasPipelineRules {
+  autoExtractLastFrame?: boolean;
+  pickSharpestTail?: boolean;
+  copyMasterRefs?: boolean;
+  maxLastFrameHops?: number;
+  autoRunNext?: boolean;
+  autoBalanceVo?: boolean;
+  autoTrimFrozenEnds?: boolean;
+  jCutSec?: number;
+}
+
 export interface NodeTake {
   id: string;
   createdAt: string;
@@ -437,6 +458,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   prompt?: string;
   negativePrompt?: string;
   dialogueText?: string;
+  autoExtractFromNodeId?: string;
   model?: string;
   providerId?: string;
   mode?: string;
@@ -538,6 +560,8 @@ export interface CanvasDocument extends CanvasGraph {
   name: string;
   viewport?: CanvasViewport;
   consistencyLock?: ConsistencyLock;
+  modelPolicy?: CanvasModelPolicy;
+  pipelineRules?: CanvasPipelineRules;
   revision?: string;
   createdAt: string;
   updatedAt: string;

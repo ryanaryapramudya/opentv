@@ -58,6 +58,13 @@ import {
   runEditorQaCheck,
 } from '../media/editor-qa.ts';
 import { applyContinuityLock } from '../../shared/continuity-bible.ts';
+import { planShotsForModelLimit } from '../../shared/shot-planner.ts';
+import {
+  deleteProductionBlueprint,
+  getProductionBlueprint,
+  listProductionBlueprints,
+  saveProductionBlueprint,
+} from '../projects/production-blueprints.ts';
 import {
   readEditorTimelineSnapshots,
   saveEditorTimelineSnapshot,
@@ -4945,6 +4952,350 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: 'opentv_preset_save',
+    title: 'Save Production Blueprint Preset',
+    description:
+      'Save a reusable named Production Blueprint to disk (modelPolicy, continuityLock, pipelineRules, and optional editorRecipe) so any MCP agent can reuse exact settings across projects.',
+    inputShape: {
+      name: z.string().min(1),
+      slug: z.string().optional(),
+      description: z.string().optional(),
+      projectId: z.string().optional(),
+      canvasId: z.string().optional(),
+      editorNodeId: z.string().optional(),
+      modelPolicy: z
+        .object({
+          videoModel: z.string().optional(),
+          maxClipSec: z.number().min(3).max(30).optional(),
+          targetMinClipSec: z.number().min(2).max(20).optional(),
+          aspectRatio: z.enum(['auto', '9:16', '16:9', '1:1', '4:3', '3:4']).optional(),
+          resolution: z.string().optional(),
+          maxWordsPerSec: z.number().min(1.2).max(4.5).optional(),
+          headTailBufferSec: z.number().min(0).max(2).optional(),
+        })
+        .optional(),
+      pipelineRules: z
+        .object({
+          autoExtractLastFrame: z.boolean().optional(),
+          pickSharpestTail: z.boolean().optional(),
+          copyMasterRefs: z.boolean().optional(),
+          maxLastFrameHops: z.number().int().min(1).max(4).optional(),
+          autoRunNext: z.boolean().optional(),
+          autoBalanceVo: z.boolean().optional(),
+          autoTrimFrozenEnds: z.boolean().optional(),
+          jCutSec: z.number().min(0).max(1.5).optional(),
+        })
+        .optional(),
+    },
+    handler: async (args, deps) => {
+      let modelPolicy = args.modelPolicy;
+      let pipelineRules = args.pipelineRules;
+      let consistencyLock;
+      let editorRecipe;
+      if (args.projectId) {
+        const canvas = await deps.projectStore.getCanvas(String(args.projectId), args.canvasId);
+        consistencyLock = canvas.consistencyLock;
+        modelPolicy = modelPolicy ?? canvas.modelPolicy;
+        pipelineRules = pipelineRules ?? canvas.pipelineRules;
+        const exportTool = OPENTV_MCP_TOOLS.find((t) => t.name === 'opentv_editor_export_preset');
+        const editorNode = args.editorNodeId
+          ? canvas.nodes.find((n) => n.id === String(args.editorNodeId))
+          : canvas.nodes.find((n) => n.type === 'editor' && n.data.editorTimeline);
+        if (exportTool && editorNode?.data.editorTimeline) {
+          editorRecipe = (await exportTool.handler(
+            { projectId: args.projectId, canvasId: canvas.id, nodeId: editorNode.id },
+            deps,
+          )) as Record<string, unknown>;
+        }
+      }
+      const saved = await saveProductionBlueprint({
+        name: String(args.name),
+        slug: args.slug,
+        description: args.description,
+        modelPolicy,
+        consistencyLock,
+        pipelineRules,
+        editorRecipe: editorRecipe as Parameters<typeof saveProductionBlueprint>[0]['editorRecipe'],
+      });
+      return { saved: true, blueprint: saved };
+    },
+  },
+  {
+    name: 'opentv_preset_list',
+    title: 'List Production Blueprint Presets',
+    description: 'List all saved Production Blueprint presets stored locally on disk.',
+    readOnlyHint: true,
+    inputShape: {},
+    handler: async () => {
+      const blueprints = await listProductionBlueprints();
+      return {
+        count: blueprints.length,
+        blueprints: blueprints.map((b) => ({
+          slug: b.slug,
+          name: b.name,
+          description: b.description,
+          updatedAt: b.updatedAt,
+          videoModel: b.modelPolicy?.videoModel,
+          maxClipSec: b.modelPolicy?.maxClipSec,
+          hasContinuityLock: Boolean(b.consistencyLock?.locked),
+          hasPipelineRules: Boolean(b.pipelineRules),
+          hasEditorRecipe: Boolean(b.editorRecipe),
+        })),
+      };
+    },
+  },
+  {
+    name: 'opentv_preset_apply',
+    title: 'Apply Production Blueprint Preset',
+    description:
+      'Apply a saved Production Blueprint (modelPolicy, consistencyLock, pipelineRules, and optional editorRecipe) onto a target canvas. Supports dryRun.',
+    inputShape: {
+      slug: z.string().min(1),
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      editorNodeId: z.string().optional(),
+      applyEditorRecipe: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
+    },
+    handler: async (args, deps) => {
+      const bp = await getProductionBlueprint(String(args.slug));
+      if (!bp) throw new Error(`Production blueprint "${String(args.slug)}" not found.`);
+      const projectId = String(args.projectId);
+      const canvasPreview = await deps.projectStore.getCanvas(projectId, args.canvasId);
+      if (args.dryRun) {
+        return {
+          dryRun: true,
+          slug: bp.slug,
+          canvasId: canvasPreview.id,
+          willApply: {
+            modelPolicy: Boolean(bp.modelPolicy),
+            consistencyLock: Boolean(bp.consistencyLock),
+            pipelineRules: Boolean(bp.pipelineRules),
+            editorRecipe: Boolean(args.applyEditorRecipe !== false && bp.editorRecipe),
+          },
+          blueprint: bp,
+        };
+      }
+      const { canvas } = await deps.projectStore.mutateCanvas(projectId, canvasPreview.id, () => ({
+        patch: {
+          ...(bp.modelPolicy ? { modelPolicy: bp.modelPolicy } : {}),
+          ...(bp.consistencyLock ? { consistencyLock: bp.consistencyLock } : {}),
+          ...(bp.pipelineRules ? { pipelineRules: bp.pipelineRules } : {}),
+        },
+        meta: undefined,
+      }));
+      reportCanvasCommit(deps, canvas);
+
+      let editorApplyResult: unknown = null;
+      if (args.applyEditorRecipe !== false && bp.editorRecipe) {
+        const edNode = args.editorNodeId
+          ? canvas.nodes.find((n) => n.id === String(args.editorNodeId))
+          : canvas.nodes.find((n) => n.type === 'editor');
+        const applyTool = OPENTV_MCP_TOOLS.find((t) => t.name === 'opentv_editor_apply_preset');
+        if (edNode && applyTool) {
+          editorApplyResult = await applyTool.handler(
+            {
+              projectId,
+              canvasId: canvas.id,
+              nodeId: edNode.id,
+              preset: {
+                presetVersion: 1,
+                ...bp.editorRecipe,
+                clipRules: bp.editorRecipe.clipRules ?? [],
+              },
+            },
+            deps,
+          );
+        }
+      }
+      return {
+        dryRun: false,
+        slug: bp.slug,
+        canvasId: canvas.id,
+        canvasRevision: canvas.revision,
+        modelPolicy: canvas.modelPolicy,
+        consistencyLock: canvas.consistencyLock,
+        pipelineRules: canvas.pipelineRules,
+        editorApplyResult,
+      };
+    },
+  },
+  {
+    name: 'opentv_preset_delete',
+    title: 'Delete Production Blueprint Preset',
+    description: 'Delete a saved Production Blueprint preset by slug.',
+    inputShape: {
+      slug: z.string().min(1),
+    },
+    handler: async (args) => {
+      const deleted = await deleteProductionBlueprint(String(args.slug));
+      return { deleted, slug: String(args.slug) };
+    },
+  },
+  {
+    name: 'opentv_plan_shots',
+    title: 'Plan Shots for Model Clip Limits',
+    description:
+      'Split script lines automatically to fit video model clip limits (e.g. Veo 8s, Omni 10s, Wan 5s) using natural dialogue word-budgets (reserving head/tail buffer for auto-trim) and enforcing maxLastFrameHops=2.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().optional(),
+      canvasId: z.string().optional(),
+      videoModel: z.string().optional(),
+      maxClipSec: z.number().min(3).max(30).optional(),
+      minClipSec: z.number().min(2).max(20).optional(),
+      maxWordsPerSec: z.number().min(1.2).max(4.5).optional(),
+      headTailBufferSec: z.number().min(0).max(2).optional(),
+      maxLastFrameHops: z.number().int().min(1).max(4).optional(),
+      lines: z
+        .array(
+          z.object({
+            speaker: z.string().optional(),
+            text: z.string().min(1),
+            sceneGroup: z.string().optional(),
+            chainMode: z.enum(['new_angle', 'same_action']).optional(),
+          }),
+        )
+        .min(1),
+    },
+    handler: async (args, deps) => {
+      let modelPolicy;
+      if (args.projectId) {
+        try {
+          const canvas = await deps.projectStore.getCanvas(String(args.projectId), args.canvasId);
+          modelPolicy = canvas.modelPolicy;
+        } catch {
+          // fail-open: use explicit options if canvas unavailable
+        }
+      }
+      return {
+        ...planShotsForModelLimit(args.lines, {
+          videoModel: args.videoModel,
+          modelPolicy,
+          maxClipSec: args.maxClipSec,
+          minClipSec: args.minClipSec,
+          maxWordsPerSec: args.maxWordsPerSec,
+          headTailBufferSec: args.headTailBufferSec,
+          maxLastFrameHops: args.maxLastFrameHops,
+        }),
+      };
+    },
+  },
+  {
+    name: 'opentv_chain_video_shots',
+    title: 'Build Chained Video Shots Graph',
+    description:
+      'One-call graph builder: creates video nodes left-to-right from planned shots, attaches Master Anchor ref_image nodes to every shot, applies canvas consistencyLock, and wires autoExtractFromNodeId (0-credit auto last-frame extraction on completion) for same_action shots.',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      masterRefNodeIds: z.array(z.string().min(1)).optional(),
+      videoModel: z.string().optional(),
+      providerId: z.string().optional(),
+      aspectRatio: ASPECT_RATIO_ENUM.optional(),
+      resolution: z.string().optional(),
+      autoExtractLastFrame: z.boolean().optional(),
+      startX: z.number().optional(),
+      startY: z.number().optional(),
+      shots: z
+        .array(
+          z.object({
+            label: z.string().min(1),
+            prompt: z.string().optional(),
+            dialogueText: z.string().optional(),
+            durationSec: z.number().min(2).max(30).optional(),
+            chainMode: z.enum(['new_angle', 'same_action']).optional(),
+          }),
+        )
+        .min(1),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const autoExtract = args.autoExtractLastFrame !== false;
+      const startX = args.startX ?? 200;
+      const startY = args.startY ?? 200;
+      const spacingX = 420;
+
+      const { canvas, meta } = await deps.projectStore.mutateCanvas(
+        projectId,
+        args.canvasId,
+        (current) => {
+          const nodes = [...current.nodes];
+          const edges: CanvasEdge[] = [...current.edges];
+          const validMasters = ((args.masterRefNodeIds ?? []) as string[]).filter((rid: string) =>
+            nodes.some((n) => n.id === rid && n.type === 'image'),
+          );
+          const createdNodes: Array<{ id: string; label: string; mode: string; autoExtractFromNodeId?: string }> = [];
+          const createdEdgeIds: string[] = [];
+          let prevVideoId: string | undefined;
+
+          const model = args.videoModel ?? current.modelPolicy?.videoModel;
+          const aspectRatio = args.aspectRatio ?? current.modelPolicy?.aspectRatio ?? '9:16';
+          const resolution = args.resolution ?? current.modelPolicy?.resolution ?? '720p';
+
+          (args.shots as Array<{
+            label: string;
+            prompt?: string;
+            dialogueText?: string;
+            durationSec?: number;
+            chainMode?: 'new_angle' | 'same_action';
+          }>).forEach((shot, i: number) => {
+            const id = `node-${randomUUID()}`;
+            const isChain = i > 0 && shot.chainMode === 'same_action' && Boolean(prevVideoId);
+            const rawPrompt = shot.prompt?.trim() || shot.dialogueText?.trim() || '';
+            const locked = applyContinuityLock(rawPrompt, current.consistencyLock);
+            const newNode: CanvasNode = {
+              id,
+              type: 'video',
+              position: { x: startX + i * spacingX, y: startY },
+              data: {
+                nodeType: 'video',
+                status: 'idle',
+                label: shot.label,
+                prompt: locked.prompt,
+                ...(locked.negativePromptAddition ? { negativePrompt: locked.negativePromptAddition } : {}),
+                ...(shot.dialogueText ? { dialogueText: shot.dialogueText } : {}),
+                durationSec: shot.durationSec ?? current.modelPolicy?.maxClipSec ?? 8,
+                mode: isChain ? 'image-to-video' : 'reference-to-video',
+                aspectRatio,
+                resolution,
+                ...(model ? { model } : {}),
+                ...(args.providerId ? { providerId: args.providerId } : {}),
+                ...(isChain && autoExtract && prevVideoId ? { autoExtractFromNodeId: prevVideoId } : {}),
+              },
+            };
+            nodes.push(newNode);
+            for (const masterId of validMasters) {
+              const eId = `edge-${randomUUID()}`;
+              edges.push({
+                id: eId,
+                source: masterId,
+                target: id,
+                sourceHandle: 'out_image',
+                targetHandle: 'ref_image',
+              });
+              createdEdgeIds.push(eId);
+            }
+            createdNodes.push({
+              id,
+              label: shot.label,
+              mode: newNode.data.mode ?? 'reference-to-video',
+              ...(newNode.data.autoExtractFromNodeId ? { autoExtractFromNodeId: newNode.data.autoExtractFromNodeId } : {}),
+            });
+            prevVideoId = id;
+          });
+          return { patch: { nodes, edges }, meta: { createdNodes, createdEdgeIds, masterRefsAttached: validMasters.length } };
+        },
+      );
+      reportCanvasCommit(deps, canvas);
+      return {
+        canvasId: canvas.id,
+        canvasRevision: canvas.revision,
+        ...meta,
+      };
+    },
+  },
+  {
     name: 'opentv_editor_generate_ambience',
     title: 'Generate Procedural Ambience Bed',
     description:
@@ -5960,6 +6311,12 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_editor_auto_reframe: 'canvas',
   opentv_canvas_set_continuity_lock: 'canvas',
   opentv_check_frame_consistency: 'asset',
+  opentv_preset_save: 'export',
+  opentv_preset_list: 'export',
+  opentv_preset_apply: 'export',
+  opentv_preset_delete: 'export',
+  opentv_plan_shots: 'canvas',
+  opentv_chain_video_shots: 'canvas',
   opentv_editor_export_preset: 'canvas',
   opentv_editor_apply_preset: 'canvas',
   opentv_export_project: 'export',

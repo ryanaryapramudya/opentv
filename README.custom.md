@@ -69,6 +69,10 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
   - **B2** `checkImageConsistency()` + tool **`opentv_check_frame_consistency`** (cek `ΔY`, `chromaDelta`, `satRatio` gambar *First Frame* terhadap *Master Plate* sebelum bayar kredit video).
   - **B3** `grainStrength` (`0–15`, FFmpeg LGPL `noise=alls=G:allf=t+u`) di `stitchClips`, `EditorTimelineState`, preset, dan `timelinePreflight`.
   - **B4** `jCutSec` (`0–1.5s`) di `opentv_editor_update_timeline` & `opentv_editor_auto_edit` (menggeser dialog `audio-vo` masuk lebih awal tepat sebelum cut video tanpa menabrak VO sebelumnya).
+- **Paket C (`C1–C3`) — Production Blueprint Library, Shot Planner (`8s`/`10s`), & Auto-Extract Hook:**
+  - **C1** `server/projects/production-blueprints.ts` + tool **`opentv_preset_save`**, **`opentv_preset_list`**, **`opentv_preset_apply`**, **`opentv_preset_delete`** (menyimpan `modelPolicy`, `consistencyLock`, `pipelineRules`, dan `editorRecipe` lokal di `<configDir>/production-blueprints/`).
+  - **C2** `shared/shot-planner.ts` + tool **`opentv_plan_shots`** (memecah naskah sesuai batas Veo `8s` / Omni `10s` / Wan `5s`, word-budget natural, buffer kepala/ekor, dan reset otomatis setelah `maxLastFrameHops = 2`) + warning `duration_exceeds_model_limit` & `dialogue_density_too_high` di `opentv_validate_canvas`.
+  - **C3** hook otomatis di `server/workflows/executor.ts` (`autoExtractFromNodeId`, default `autoRunNext: false`, 0 kredit) + 1-call builder **`opentv_chain_video_shots`** (pasang *Master Anchor* di semua shot + `autoExtractLastFrame` pada shot `same_action`).
 
 ### 6. Automasi Penuh & UI Parity (`#1–#9`)
 - **#1 Script-aware `opentv_editor_auto_match`** — transkripsi video 1× via Whisper + *monotonic DP alignment* (`alignExpectedTextsToWindows`) memakai `expectedText`, sehingga 1 bunyi noise/napas tidak menggeser stem berikutnya; fallback aman ke urutan multi-speaker lip/RMS.

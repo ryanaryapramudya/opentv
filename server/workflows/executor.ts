@@ -13,6 +13,7 @@ import { usesRunway } from '../../shared/runway.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs } from './image-inputs.ts';
 import { toAssetRef } from '../projects/asset-paths.ts';
+import { extractFrameTool } from '../projects/extract-frame.ts';
 import { GenerationTrace, generationStep } from '../generation-tracking.ts';
 import { markAssetAccessFailure } from '../media/asset-access.ts';
 import { isJobDispatched, isLocalOnlyDispatch, prepareJobCancellation } from './cancellation.ts';
@@ -3064,6 +3065,89 @@ export class WorkflowExecutor {
         ...(finalOutcome !== 'success' && job.error ? { error: job.error } : {}),
       });
       videos?.set(nodeId, { count: (previous?.count ?? 0) + 1, fingerprint: fingerprint(finalNode), job });
+      if (finalNode.type === 'video' && finalOutcome === 'success') {
+        try {
+          const rules = canvas.pipelineRules;
+          const pickSharpest = rules?.pickSharpestTail !== false;
+          const targets = canvas.nodes.filter(
+            (n) => n.type === 'video' && n.data.autoExtractFromNodeId === finalNode.id,
+          );
+          for (const tgt of targets) {
+            const existingBridgeEdge = canvas.edges.find(
+              (e) =>
+                e.target === tgt.id &&
+                e.targetHandle === 'first_frame' &&
+                canvas.nodes.some(
+                  (bn) =>
+                    bn.id === e.source &&
+                    bn.type === 'image' &&
+                    bn.data.takeHistory?.[0]?.modelId === 'local:extracted-frame',
+                ),
+            );
+            if (existingBridgeEdge) {
+              const saved = await extractFrameTool.run(
+                {
+                  projectId: project.id,
+                  canvasId: canvas.id,
+                  nodeId: finalNode.id,
+                  target: 'last',
+                  pickSharpestTail: pickSharpest,
+                  createCanvasNode: false,
+                },
+                this.store,
+                () => true,
+              );
+              await this.store.mutateCanvas(project.id, canvas.id, (cur) => ({
+                patch: {
+                  nodes: cur.nodes.map((n) =>
+                    n.id === existingBridgeEdge.source
+                      ? {
+                          ...n,
+                          data: {
+                            ...n.data,
+                            status: 'completed',
+                            outputAssets: [saved.asset],
+                            activeTakeIndex: 0,
+                            takeHistory: [
+                              {
+                                id: 'take-' + n.id + '-' + Date.now(),
+                                createdAt: saved.asset.createdAt,
+                                modelId: 'local:extracted-frame',
+                                costUsd: 0,
+                                prompt: '',
+                                aspectRatio: n.data.aspectRatio,
+                                outputMetadataSource: 'file',
+                                outputAssets: [saved.asset],
+                              },
+                            ],
+                          },
+                        }
+                      : n,
+                  ),
+                },
+                meta: undefined,
+              }));
+            } else {
+              await extractFrameTool.run(
+                {
+                  projectId: project.id,
+                  canvasId: canvas.id,
+                  nodeId: finalNode.id,
+                  target: 'last',
+                  pickSharpestTail: pickSharpest,
+                  connectToNodeId: tgt.id,
+                  connectTargetHandle: 'first_frame',
+                  copyMasterRefs: rules?.copyMasterRefs !== false,
+                },
+                this.store,
+                () => true,
+              );
+            }
+          }
+        } catch {
+          // fail-open: never fail a completed video generation because auto-extract had an issue
+        }
+      }
       return { node: finalNode, canvas, job };
     } catch (cause) {
       const queueStopped = Boolean(

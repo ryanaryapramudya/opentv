@@ -241,7 +241,7 @@ export function sanitizeFilename(raw: string): string {
   return base || `asset-${Date.now()}`;
 }
 
-type CanvasPatch = Partial<Pick<CanvasDocument, 'name' | 'nodes' | 'edges' | 'groups' | 'viewport' | 'consistencyLock'>>;
+type CanvasPatch = Partial<Pick<CanvasDocument, 'name' | 'nodes' | 'edges' | 'groups' | 'viewport' | 'consistencyLock' | 'modelPolicy' | 'pipelineRules'>>;
 // Save entity links with the canvas metadata, or alone when all sheets were reused (null patch).
 type CanvasMutation<T> = { patch: CanvasPatch | null; meta: T; entities?: ProjectMetadata['entities'] };
 
