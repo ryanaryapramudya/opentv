@@ -16,10 +16,12 @@ interface Options {
   videoPath: string;
   target: 'first' | 'last' | 'time';
   timestampSec?: number;
+  pickSharpestTail?: boolean;
+  tailWindowSec?: number;
   signal?: AbortSignal;
 }
 
-export async function extractVideoFrame({ videoPath, target, timestampSec, signal }: Options) {
+export async function extractVideoFrame({ videoPath, target, timestampSec, pickSharpestTail, tailWindowSec, signal }: Options) {
   if (target === 'time' && !Number.isFinite(timestampSec)) throw new FrameError('invalid_timestamp');
   const deadline = AbortSignal.timeout(15000);
   const options = { signal: signal ? AbortSignal.any([deadline, signal]) : deadline, maxBuffer: 8 * 1024 * 1024 };
@@ -85,8 +87,74 @@ export async function extractVideoFrame({ videoPath, target, timestampSec, signa
       if (Number.isSafeInteger(pts) || from === undefined) return pts;
     }
   }
-  const pts = await selectTimestamp();
+  let pts = await selectTimestamp();
   if (pts === undefined || !Number.isSafeInteger(pts)) throw new FrameError('extract_frame_failed');
+  let pickedSharpTail = false;
+
+  if (target === 'last' && pickSharpestTail) {
+    const lastSec = Math.max(0, pts * tick - origin);
+    const windowSec = Number.isFinite(tailWindowSec) ? Math.max(0.2, Math.min(2.0, tailWindowSec!)) : 0.6;
+    if (lastSec > windowSec) {
+      const scanSeek = Math.max(0, pts * tick - fileStart - windowSec);
+      try {
+        const { stdout } = await runCommand(ffmpeg!, [
+          '-nostdin', '-v', 'error', ...inputs, '-copyts',
+          ...(scanSeek > 0 ? ['-ss', String(scanSeek)] : []),
+          '-i', videoPath, '-map', '0:V:0', '-an',
+          '-vf', 'scale=160:-2,signalstats,blurdetect,metadata=print:file=-',
+          '-f', 'null', '-',
+        ], options);
+        const candidates: Array<{ pts: number; yavg: number; blur: number }> = [];
+        let curPts: number | null = null;
+        let curYavg: number | null = null;
+        let curBlur: number | null = null;
+        const flush = () => {
+          if (curPts !== null && Number.isSafeInteger(curPts) && curBlur !== null && curYavg !== null) {
+            candidates.push({ pts: curPts, yavg: curYavg, blur: curBlur });
+          }
+          curPts = null;
+          curYavg = null;
+          curBlur = null;
+        };
+        for (const line of stdout.split(/\r?\n/)) {
+          const fm = line.match(/^frame:\d+\s+pts:(-?\d+)/);
+          if (fm) {
+            flush();
+            curPts = Number(fm[1]);
+            continue;
+          }
+          const ym = line.match(/lavfi\.signalstats\.YAVG=([0-9.]+)/);
+          if (ym) { curYavg = Number(ym[1]); continue; }
+          const bm = line.match(/lavfi\.blur=([0-9.]+)/);
+          if (bm) curBlur = Number(bm[1]);
+        }
+        flush();
+        const tailMaxPts = pts;
+        const underTail = candidates.filter((c) => c.pts <= tailMaxPts);
+        const peakYavg = underTail.reduce((m, c) => Math.max(m, c.yavg), 0);
+        const minBright = Math.max(18, peakYavg * 0.65);
+        const valid = underTail.filter((c) => c.yavg >= minBright);
+        const pool = valid.length > 0 ? valid : underTail;
+        if (pool.length > 0) {
+          // Pick sharpest (lowest blur); prefer later frame when sharpness is virtually tied.
+          let best = pool[pool.length - 1]!;
+          for (let i = pool.length - 2; i >= 0; i--) {
+            const c = pool[i]!;
+            if (c.blur < best.blur - 0.05) {
+              best = c;
+            }
+          }
+          if (best.pts !== pts) {
+            pts = best.pts;
+            pickedSharpTail = true;
+          }
+        }
+      } catch {
+        // fail-open: fall back to exact last frame PTS if sharpness scan fails
+      }
+    }
+  }
+
   const actualTimeSec = Math.max(0, pts * tick - origin);
   const seekTime = pts * tick - fileStart - 0.25;
   // Match integer stream ticks, so the encoded PNG and reported PTS cannot drift.
@@ -106,5 +174,5 @@ export async function extractVideoFrame({ videoPath, target, timestampSec, signa
   if (!dims || !buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
     throw new FrameError('extract_frame_failed');
   }
-  return { buffer, ...dims, actualTimeSec };
+  return { buffer, ...dims, actualTimeSec, ...(pickedSharpTail ? { pickedSharpTail: true } : {}) };
 }

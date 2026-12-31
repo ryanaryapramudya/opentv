@@ -55,6 +55,10 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
   - `server/media/ffmpeg.ts` (`generateAmbienceAudio`): default loudness dinaikkan + `alimiter` sehingga saat dipasang `volume: 0.25–0.35` tidak tenggelam di `-56 dB`.
   - `server/mcp/tools.ts` (`autoBalanceVo` & `unconnectedAudioNodes`) + `server/mcp/canvas-validate.ts` (`orphan_audio_node` warning): keseimbangan level VO otomatis ke target `-18 dB` dan deteksi node audio yatim yang belum tersambung ke editor.
   - `server/media/editor-ai.ts`: `tokenSimilarity` menggabungkan F1 + Jaccard dengan penalti mismatch kata/digit angka (mencegah frasa mirip seperti *"delapan menit"* tertukar dengan *"enam puluh delapan menit"*).
+- **Ekstrak Frame Cerdas & Auto-Wire Lanjut Shot (Canvas):**
+  - `server/media/extract-frame.ts`: opsi `pickSharpestTail` (memindai `tailWindowSec` terakhir via FFmpeg `signalstats` + `blurdetect` untuk menghindari frame blur/gelap).
+  - `server/projects/extract-frame.ts` (`opentv_extract_video_frame` + REST): tambah `connectToNodeId` (`connectTargetHandle: 'first_frame' | 'last_frame' | 'ref_image'`) dan `createNextVideoNode` (`nextVideoPrompt`) agar langsung menyambung frame terakhir Video 1 ke Video 2 di canvas yang sama.
+  - `web/src/components/canvas/extractFrame.ts`: tombol UI *Continue video from last frame* (`last_continue_video`) otomatis memakai `pickSharpestTail: true`.
 
 ### 6. Automasi Penuh & UI Parity (`#1–#9`)
 - **#1 Script-aware `opentv_editor_auto_match`** — transkripsi video 1× via Whisper + *monotonic DP alignment* (`alignExpectedTextsToWindows`) memakai `expectedText`, sehingga 1 bunyi noise/napas tidak menggeser stem berikutnya; fallback aman ke urutan multi-speaker lip/RMS.

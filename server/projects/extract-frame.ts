@@ -3,7 +3,9 @@ import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { Context, Hono } from 'hono';
 import * as z from 'zod';
-import type { CanvasDocument, CanvasNode } from '../../shared/types.ts';
+import type { CanvasDocument, CanvasEdge, CanvasNode } from '../../shared/types.ts';
+import { computeQuickSpawnPosition } from '../../shared/canvas-graph.ts';
+import { activeVisualTake } from '../../shared/video-take.ts';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
 import { frameInput, frameNode, frameTime } from '../../shared/extracted-frame.ts';
 import { assetResponse } from '../asset-response.ts';
@@ -18,6 +20,8 @@ const id = z.string().min(1);
 const selection = {
   target: z.enum(['first', 'last', 'time']),
   timestampSec: z.number().finite().optional(),
+  pickSharpestTail: z.boolean().optional(),
+  tailWindowSec: z.number().min(0.2).max(2.0).optional(),
 };
 const body = z.object({
   ...selection, relativePath: id, sourceAssetId: id.optional(), sourceProjectId: id.optional(),
@@ -56,7 +60,9 @@ async function saveFrame(store: ProjectStore, projectId: string, input: z.infer<
   }
   const before = await stat(videoPath);
   if (!before.isFile()) throw new FrameError('invalid_frame_request');
-  const { buffer, width, height, actualTimeSec } = await extractVideoFrame({ videoPath, target, timestampSec, signal });
+  const { buffer, width, height, actualTimeSec, pickedSharpTail } = await extractVideoFrame({
+    videoPath, target, timestampSec, pickSharpestTail: input.pickSharpestTail, tailWindowSec: input.tailWindowSec, signal,
+  });
   const after = await stat(videoPath);
   if (before.ino !== after.ino || before.ctimeMs !== after.ctimeMs) throw new FrameError('source_changed');
   signal?.throwIfAborted();
@@ -67,7 +73,7 @@ async function saveFrame(store: ProjectStore, projectId: string, input: z.infer<
     imageOrigin: { model: 'local:extracted-frame', mode: 'extracted-frame' },
     frameSource: { sourceProjectId: owner, sourceAssetId: source.id, sourceNodeId: node?.id, sourceTakeId: current?.takeId, target, actualTimeSec },
   });
-  return { asset: toAssetRef(saved), actualTimeSec };
+  return { asset: toAssetRef(saved), actualTimeSec, ...(pickedSharpTail ? { pickedSharpTail: true } : {}) };
 }
 
 function notifyFrameSaved(projectId: string, canvasId?: string) {
@@ -102,7 +108,12 @@ export function registerFrameRoute(api: Hono, store: ProjectStore, allowed: (c: 
 
 const inputShape = {
   ...selection, label: z.string().optional(), projectId: id, canvasId: id.optional(), nodeId: id.optional(), videoRelativePath: id.optional(),
-  createCanvasNode: z.boolean().optional(), expectedRevision: id.optional(),
+  createCanvasNode: z.boolean().optional(),
+  connectToNodeId: id.optional(),
+  connectTargetHandle: z.enum(['first_frame', 'last_frame', 'ref_image']).optional(),
+  createNextVideoNode: z.boolean().optional(),
+  nextVideoPrompt: z.string().optional(),
+  expectedRevision: id.optional(),
 };
 
 export type ExtractFrameArgs = z.output<z.ZodObject<typeof inputShape>>;
@@ -110,7 +121,7 @@ export type ExtractFrameArgs = z.output<z.ZodObject<typeof inputShape>>;
 export const extractFrameTool = {
   name: 'opentv_extract_video_frame',
   title: 'Extract Video Frame',
-  description: 'Extract a local video frame as PNG. Supply either nodeId or videoRelativePath. For time, supply timestampSec. Creates an image node by default.',
+  description: 'Extract a local video frame as PNG. Supply either nodeId or videoRelativePath. Supports pickSharpestTail (avoids blurry/dark end frames), connectToNodeId (auto-wires edge to an existing node), and createNextVideoNode (spawns & wires a continuation video node on the same canvas).',
   inputShape,
   async run(args: ExtractFrameArgs, store: ProjectStore, access: ProjectAccess, signal?: AbortSignal, committed?: (canvas: CanvasDocument) => void) {
     const { projectId, nodeId, videoRelativePath, target } = args;
@@ -140,8 +151,65 @@ export const extractFrameTool = {
     try {
       const { canvas, meta } = await store.mutateCanvas(projectId, canvasId, current => {
         signal?.throwIfAborted();
-        const node = frameNode(current.nodes, source, result.asset, label, 'node-' + randomUUID());
-        return { patch: { nodes: [...current.nodes, node] }, meta: node.id };
+        const nodes = [...current.nodes];
+        const edges: CanvasEdge[] = [...current.edges];
+        const imageNode = frameNode(nodes, source, result.asset, label, 'node-' + randomUUID());
+        nodes.push(imageNode);
+        let createdVideoNodeId: string | undefined;
+        let createdEdgeId: string | undefined;
+
+        if (args.connectToNodeId) {
+          const targetNode = nodes.find(n => n.id === args.connectToNodeId);
+          if (!targetNode) throw new FrameError(`Target node "${args.connectToNodeId}" not found on canvas "${canvasId}".`);
+          const targetHandle = args.connectTargetHandle ?? 'first_frame';
+          const exists = edges.some(e => e.source === imageNode.id && e.target === targetNode.id && e.targetHandle === targetHandle);
+          if (!exists) {
+            createdEdgeId = 'edge-' + randomUUID();
+            edges.push({
+              id: createdEdgeId,
+              source: imageNode.id,
+              target: targetNode.id,
+              sourceHandle: 'out_image',
+              targetHandle,
+            });
+          }
+        } else if (args.createNextVideoNode) {
+          const take = source?.data ? activeVisualTake(source.data) : undefined;
+          const aspectRatio = take?.aspectRatio ?? source?.data.aspectRatio ?? imageNode.data.aspectRatio;
+          const nextVideoId = 'node-' + randomUUID();
+          const nextVideoNode: CanvasNode = {
+            id: nextVideoId,
+            type: 'video',
+            position: computeQuickSpawnPosition(nodes, imageNode, 'downstream', 'video', {}, aspectRatio),
+            data: {
+              nodeType: 'video',
+              status: 'idle',
+              prompt: args.nextVideoPrompt ?? '',
+              label: `${source?.data.label || path.parse(location).name} · Next Shot`,
+              mode: 'image-to-video',
+              aspectRatio,
+              resolution: take?.resolution ?? source?.data.resolution,
+              durationSec: take?.durationSec ?? source?.data.durationSec ?? 5,
+              model: take?.modelId ?? source?.data.model,
+              providerId: take?.providerId ?? source?.data.providerId,
+            },
+          };
+          nodes.push(nextVideoNode);
+          createdVideoNodeId = nextVideoId;
+          createdEdgeId = 'edge-' + randomUUID();
+          edges.push({
+            id: createdEdgeId,
+            source: imageNode.id,
+            target: nextVideoId,
+            sourceHandle: 'out_image',
+            targetHandle: 'first_frame',
+          });
+        }
+
+        return {
+          patch: { nodes, edges },
+          meta: { createdNodeId: imageNode.id, createdVideoNodeId, createdEdgeId },
+        };
       }, {
         expectedRevision: revision,
         onCanvasCommit() {
@@ -152,7 +220,13 @@ export const extractFrameTool = {
       committed?.(canvas);
       emitEvent({ type: 'canvas:updated', projectId, canvasId, payload: { canvas } });
       await publishCover?.();
-      return { ...result, createdNodeId: meta, canvasRevision: canvas.revision };
+      return {
+        ...result,
+        createdNodeId: meta.createdNodeId,
+        ...(meta.createdVideoNodeId ? { createdVideoNodeId: meta.createdVideoNodeId } : {}),
+        ...(meta.createdEdgeId ? { createdEdgeId: meta.createdEdgeId } : {}),
+        canvasRevision: canvas.revision,
+      };
     } catch (error) {
       // A project metadata write can fail after the canvas already references the PNG.
       if (!canvasCommitted) {

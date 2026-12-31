@@ -45,6 +45,7 @@ export async function extractFrameToCanvas(id: string, action: FrameAction, trig
       canvasId, nodeId: id, sourceAssetId: input.asset.id, sourceTakeId: input.takeId,
       relativePath: input.asset.relativePath, sourceProjectId: input.asset.sourceProjectId,
       target, timestampSec: target === 'time' ? timestampSec : undefined,
+      ...(action === 'last_continue_video' ? { pickSharpestTail: true } : {}),
     });
     if (signal.aborted) return;
     const state = store.getState();
