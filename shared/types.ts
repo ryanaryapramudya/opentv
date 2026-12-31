@@ -120,6 +120,10 @@ export interface ConsistencyLock {
   styleId?: string;
   paletteId?: string;
   stylePrompt?: string;
+  lightingLock?: string;
+  wardrobeLock?: string;
+  cameraLock?: string;
+  negativeLock?: string;
 }
 
 export interface NodeTake {
@@ -405,6 +409,7 @@ export interface EditorTimelineState {
   duckOptions?: EditorDuckOptions;
   loudnorm?: boolean;
   autoColorMatch?: boolean;
+  grainStrength?: number;
   audioCrossfadeSec?: number;
   lutPath?: string;
   subtitleLanguage?: string;

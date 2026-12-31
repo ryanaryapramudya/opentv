@@ -5,6 +5,7 @@ import type { Context, Hono } from 'hono';
 import * as z from 'zod';
 import type { CanvasDocument, CanvasEdge, CanvasNode } from '../../shared/types.ts';
 import { computeQuickSpawnPosition } from '../../shared/canvas-graph.ts';
+import { applyContinuityLock } from '../../shared/continuity-bible.ts';
 import { activeVisualTake } from '../../shared/video-take.ts';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
 import { frameInput, frameNode, frameTime } from '../../shared/extracted-frame.ts';
@@ -178,6 +179,7 @@ export const extractFrameTool = {
         } else if (args.createNextVideoNode) {
           const take = source?.data ? activeVisualTake(source.data) : undefined;
           const aspectRatio = take?.aspectRatio ?? source?.data.aspectRatio ?? imageNode.data.aspectRatio;
+          const lockedPrompt = applyContinuityLock(args.nextVideoPrompt ?? '', current.consistencyLock);
           const nextVideoId = 'node-' + randomUUID();
           const nextVideoNode: CanvasNode = {
             id: nextVideoId,
@@ -186,7 +188,8 @@ export const extractFrameTool = {
             data: {
               nodeType: 'video',
               status: 'idle',
-              prompt: args.nextVideoPrompt ?? '',
+              prompt: lockedPrompt.prompt,
+              ...(lockedPrompt.negativePromptAddition ? { negativePrompt: lockedPrompt.negativePromptAddition } : {}),
               label: `${source?.data.label || path.parse(location).name} · Next Shot`,
               mode: 'image-to-video',
               aspectRatio,

@@ -60,6 +60,7 @@ export function computeExportSignature(t: EditorTimelineState): string {
     duckOptions: t.duckOptions,
     loudnorm: t.loudnorm,
     autoColorMatch: t.autoColorMatch,
+    grainStrength: t.grainStrength,
     audioCrossfadeSec: t.audioCrossfadeSec,
     lutPath: t.lutPath,
     subtitleLanguage: t.subtitleLanguage,

@@ -54,8 +54,10 @@ import { studioPreview } from './preview.ts';
 import { extractFrameTool, type ExtractFrameArgs } from '../projects/extract-frame.ts';
 import { emitEvent, eventBus } from '../events.ts';
 import {
+  checkImageConsistency,
   runEditorQaCheck,
 } from '../media/editor-qa.ts';
+import { applyContinuityLock } from '../../shared/continuity-bible.ts';
 import {
   readEditorTimelineSnapshots,
   saveEditorTimelineSnapshot,
@@ -1488,6 +1490,20 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       };
       if ('presets' in dataPatch) dataPatch.presets = normalizeNodeStylePresets(dataPatch.presets);
       const project = nodeType === 'image' ? await deps.projectStore.getProject(String(args.projectId)) : undefined;
+      if ((nodeType === 'image' || nodeType === 'video') && typeof dataPatch.prompt === 'string' && dataPatch.prompt.trim()) {
+        try {
+          const curCanvas = await deps.projectStore.getCanvas(String(args.projectId), args.canvasId);
+          const locked = applyContinuityLock(dataPatch.prompt, curCanvas.consistencyLock);
+          if (locked.appliedLocks.length > 0) {
+            dataPatch.prompt = locked.prompt;
+            if (locked.negativePromptAddition && !dataPatch.negativePrompt?.trim()) {
+              dataPatch.negativePrompt = locked.negativePromptAddition;
+            }
+          }
+        } catch {
+          // fail-open: preserve raw prompt if canvas pre-read fails
+        }
+      }
       const routing = await bindNewNodeModel(deps.providers, nodeType, dataPatch, {
         autoSelectVoice: args.autoSelectVoice, signal: deps.signal,
       });
@@ -2849,6 +2865,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         .optional(),
       loudnorm: z.boolean().optional(),
       autoColorMatch: z.boolean().optional(),
+      grainStrength: z.number().min(0).max(15).optional(),
       audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
       lutPath: z.string().min(1).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
@@ -2999,6 +3016,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           duckOptions: args.duckOptions as EditorDuckOptions | undefined,
           loudnorm: args.loudnorm,
           autoColorMatch: args.autoColorMatch,
+          grainStrength: args.grainStrength,
           audioCrossfadeSec: args.audioCrossfadeSec,
           lutPath: args.lutPath
             ? await deps.projectStore.resolveAssetAbsolutePath(project.id, String(args.lutPath))
@@ -3134,6 +3152,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         .optional(),
       loudnorm: z.boolean().optional(),
       autoColorMatch: z.boolean().optional(),
+      grainStrength: z.number().min(0).max(15).optional(),
       audioCrossfadeSec: z.number().nonnegative().max(1.5).optional(),
       lutPath: z.string().min(1).optional(),
       subtitleLanguage: z.string().min(2).max(16).optional(),
@@ -3266,6 +3285,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       jumpCutPaddingSec: z.number().min(0).max(0.5).optional(),
       maxJumpCutRemoveRatio: z.number().min(0.1).max(0.95).optional(),
       autoAlignAudio: z.boolean().optional(),
+      jCutSec: z.number().min(0).max(1.5).optional(),
       autoBalanceVo: z.boolean().optional(),
       targetVoDb: z.number().min(-30).max(-8).optional(),
       fitToWindows: z
@@ -3315,6 +3335,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         jumpCut: [] as Array<{ clipId: string; label: string; originalDurSec: number; partsCreated: number; removedSec: number }>,
         skipped: [] as Array<{ clipId: string; label: string; reason: string }>,
         aligned: [] as Array<{ clipId: string; label: string; fromStartSec: number; toStartSec: number }>,
+        jCutApplied: [] as Array<{ clipId: string; label: string; cutSec: number; fromStartSec: number; toStartSec: number }>,
         balanced: [] as Array<{ clipId: string; label: string; measuredMeanDb: number; fromVolume: number; toVolume: number }>,
         fitted: [] as Array<{ clipId: string; label: string; targetStartSec: number; targetEndSec: number; sourceDurSec: number; appliedSpeed: number; resultingDurSec: number; overflowSec: number; warning?: string }>,
         warnings: [] as string[],
@@ -3788,6 +3809,50 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         }
       }
 
+      if (args.jCutSec && args.jCutSec > 0.01) {
+        const lead = Math.max(0, Math.min(1.5, args.jCutSec));
+        const cutTimes = nextClips
+          .filter((c) => c.track === 'video' && c.startSec > 0.25)
+          .map((c) => c.startSec)
+          .sort((a, b) => a - b);
+        const voSorted = nextClips
+          .filter((c) => c.track === 'audio-vo' && !c.muted)
+          .sort((a, b) => a.startSec - b.startSec);
+        const effVoDur = (c: EditorTimelineClip) => {
+          const sp = c.speed !== undefined && Number.isFinite(c.speed) ? Math.max(0.5, Math.min(2, c.speed)) : 1;
+          return c.trimEndSec !== undefined && c.trimEndSec > (c.trimStartSec ?? 0)
+            ? (c.trimEndSec - (c.trimStartSec ?? 0)) / sp
+            : c.durationSec;
+        };
+        const newStartById = new Map<string, number>();
+        let prevEnd = 0;
+        for (const vo of voSorted) {
+          const nearCut = cutTimes.find((ct) => Math.abs(vo.startSec - ct) <= 0.25);
+          if (nearCut !== undefined) {
+            const candidate = Math.max(0, prevEnd > 0 ? prevEnd + 0.08 : 0, nearCut - lead);
+            if (candidate < vo.startSec - 0.02) {
+              const nextStart = Number(candidate.toFixed(3));
+              newStartById.set(vo.id, nextStart);
+              changes.jCutApplied.push({
+                clipId: vo.id,
+                label: vo.label,
+                cutSec: Number(nearCut.toFixed(3)),
+                fromStartSec: vo.startSec,
+                toStartSec: nextStart,
+              });
+              prevEnd = nextStart + effVoDur(vo);
+              continue;
+            }
+          }
+          prevEnd = Math.max(prevEnd, vo.startSec + effVoDur(vo));
+        }
+        if (newStartById.size > 0) {
+          nextClips = nextClips.map((c) =>
+            newStartById.has(c.id) ? { ...c, startSec: newStartById.get(c.id)! } : c,
+          );
+        }
+      }
+
       const nextTimeline: EditorTimelineState = {
         ...baseTimeline,
         ...(args.aspectRatio !== undefined ? { aspectRatio: args.aspectRatio } : {}),
@@ -3799,6 +3864,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.duckOptions !== undefined ? { duckOptions: args.duckOptions as EditorDuckOptions } : {}),
         ...(args.loudnorm !== undefined ? { loudnorm: args.loudnorm } : {}),
         ...(args.autoColorMatch !== undefined ? { autoColorMatch: args.autoColorMatch } : {}),
+        ...(args.grainStrength !== undefined ? { grainStrength: args.grainStrength } : {}),
         ...(args.audioCrossfadeSec !== undefined ? { audioCrossfadeSec: args.audioCrossfadeSec } : {}),
         ...(args.lutPath !== undefined ? { lutPath: args.lutPath } : {}),
         ...(args.subtitleLanguage !== undefined ? { subtitleLanguage: args.subtitleLanguage } : {}),
@@ -4401,6 +4467,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
       autoJumpCut: z.boolean().optional(),
       maxJumpCutRemoveRatio: z.number().min(0.1).max(0.95).optional(),
       autoAlignAudio: z.boolean().optional(),
+      jCutSec: z.number().min(0).max(1.5).optional(),
       autoBalanceVo: z.boolean().optional(),
       targetVoDb: z.number().min(-30).max(-8).optional(),
       fitToWindows: z
@@ -4440,6 +4507,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           maxJumpCutRemoveRatio: args.maxJumpCutRemoveRatio,
           fitToWindows: args.fitToWindows,
           autoAlignAudio: args.autoAlignAudio !== false,
+          jCutSec: args.jCutSec,
           autoBalanceVo: args.autoBalanceVo === true,
           targetVoDb: args.targetVoDb,
           dryRun: args.dryRun === true,
@@ -4568,6 +4636,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
           duckOptions: tl.duckOptions,
           loudnorm: tl.loudnorm,
           autoColorMatch: tl.autoColorMatch,
+          grainStrength: tl.grainStrength,
           audioCrossfadeSec: tl.audioCrossfadeSec,
           lutPath: tl.lutPath
             ? await deps.projectStore.resolveAssetAbsolutePath(projectId, tl.lutPath)
@@ -4776,6 +4845,106 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: 'opentv_canvas_set_continuity_lock',
+    title: 'Set Canvas Continuity Lock (Bible)',
+    description:
+      'Read or update the canvas Continuity Lock / Style Bible (locked, characterIds, stylePrompt, lightingLock, wardrobeLock, cameraLock, negativeLock). When locked is true, new image/video nodes and createNextVideoNode continuations automatically append missing continuity locks.',
+    inputShape: {
+      projectId: z.string().min(1),
+      canvasId: z.string().optional(),
+      locked: z.boolean().optional(),
+      characterIds: z.array(z.string()).optional(),
+      stylePrompt: z.string().optional(),
+      lightingLock: z.string().optional(),
+      wardrobeLock: z.string().optional(),
+      cameraLock: z.string().optional(),
+      negativeLock: z.string().optional(),
+      previewPrompt: z.string().optional(),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const hasMutation =
+        args.locked !== undefined ||
+        args.characterIds !== undefined ||
+        args.stylePrompt !== undefined ||
+        args.lightingLock !== undefined ||
+        args.wardrobeLock !== undefined ||
+        args.cameraLock !== undefined ||
+        args.negativeLock !== undefined;
+
+      if (!hasMutation) {
+        const canvas = await deps.projectStore.getCanvas(projectId, args.canvasId);
+        const lock = canvas.consistencyLock;
+        return {
+          canvasId: canvas.id,
+          consistencyLock: lock ?? null,
+          ...(args.previewPrompt ? { preview: applyContinuityLock(args.previewPrompt, lock) } : {}),
+        };
+      }
+
+      const { canvas, meta: updatedLock } = await deps.projectStore.mutateCanvas(
+        projectId,
+        args.canvasId,
+        (current) => {
+          const prev = current.consistencyLock ?? { locked: true, characterIds: [] };
+          const next = {
+            ...prev,
+            ...(args.locked !== undefined ? { locked: args.locked } : {}),
+            ...(args.characterIds !== undefined ? { characterIds: args.characterIds } : {}),
+            ...(args.stylePrompt !== undefined ? { stylePrompt: args.stylePrompt || undefined } : {}),
+            ...(args.lightingLock !== undefined ? { lightingLock: args.lightingLock || undefined } : {}),
+            ...(args.wardrobeLock !== undefined ? { wardrobeLock: args.wardrobeLock || undefined } : {}),
+            ...(args.cameraLock !== undefined ? { cameraLock: args.cameraLock || undefined } : {}),
+            ...(args.negativeLock !== undefined ? { negativeLock: args.negativeLock || undefined } : {}),
+          };
+          return { patch: { consistencyLock: next }, meta: next };
+        },
+      );
+      reportCanvasCommit(deps, canvas);
+      return {
+        canvasId: canvas.id,
+        canvasRevision: canvas.revision,
+        consistencyLock: updatedLock,
+        ...(args.previewPrompt ? { preview: applyContinuityLock(args.previewPrompt, updatedLock) } : {}),
+      };
+    },
+  },
+  {
+    name: 'opentv_check_frame_consistency',
+    title: 'Check First-Frame Visual Consistency',
+    description:
+      'Compare one or more candidate First-Frame images against a Master Plate / Character Sheet (brightness dY, chroma distance, saturation ratio) locally via FFmpeg signalstats before spending video credits.',
+    readOnlyHint: true,
+    inputShape: {
+      projectId: z.string().min(1),
+      referenceAssetPath: z.string().min(1),
+      candidateAssetPaths: z.array(z.string().min(1)).min(1),
+    },
+    handler: async (args, deps) => {
+      const projectId = String(args.projectId);
+      const absRef = await deps.projectStore.resolveAssetAbsolutePath(projectId, String(args.referenceAssetPath));
+      const absCandidates = await Promise.all(
+        (args.candidateAssetPaths as string[]).map((rel) =>
+          deps.projectStore.resolveAssetAbsolutePath(projectId, rel),
+        ),
+      );
+      const result = await checkImageConsistency(absRef, absCandidates, { signal: deps.signal });
+      return {
+        referenceAssetPath: args.referenceAssetPath,
+        referenceStats: result.referenceStats,
+        passed: result.passed,
+        items: result.items.map((it, i) => ({
+          candidateAssetPath: (args.candidateAssetPaths as string[])[i],
+          status: it.status,
+          deltaY: it.deltaY,
+          chromaDelta: it.chromaDelta,
+          satRatio: it.satRatio,
+          hints: it.hints,
+        })),
+      };
+    },
+  },
+  {
     name: 'opentv_editor_generate_ambience',
     title: 'Generate Procedural Ambience Bed',
     description:
@@ -4892,6 +5061,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         duckOptions: t.duckOptions,
         loudnorm: t.loudnorm,
         autoColorMatch: t.autoColorMatch,
+        grainStrength: t.grainStrength,
         audioCrossfadeSec: t.audioCrossfadeSec,
         subtitleLanguage: t.subtitleLanguage,
         subtitleSafeZone: t.subtitleSafeZone,
@@ -5059,6 +5229,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         ...(args.preset.duckOptions !== undefined ? { duckOptions: args.preset.duckOptions as EditorDuckOptions } : {}),
         ...(args.preset.loudnorm !== undefined ? { loudnorm: args.preset.loudnorm } : {}),
         ...(args.preset.autoColorMatch !== undefined ? { autoColorMatch: args.preset.autoColorMatch } : {}),
+        ...(args.preset.grainStrength !== undefined ? { grainStrength: args.preset.grainStrength } : {}),
         ...(args.preset.audioCrossfadeSec !== undefined ? { audioCrossfadeSec: args.preset.audioCrossfadeSec } : {}),
         ...(args.preset.subtitleLanguage !== undefined ? { subtitleLanguage: args.preset.subtitleLanguage } : {}),
         ...(args.preset.subtitleSafeZone !== undefined ? { subtitleSafeZone: args.preset.subtitleSafeZone } : {}),
@@ -5787,6 +5958,8 @@ const TOOL_CATEGORY_BY_NAME: Record<string, McpToolCategory> = {
   opentv_editor_auto_edit: 'canvas',
   opentv_editor_detect_beats: 'asset',
   opentv_editor_auto_reframe: 'canvas',
+  opentv_canvas_set_continuity_lock: 'canvas',
+  opentv_check_frame_consistency: 'asset',
   opentv_editor_export_preset: 'canvas',
   opentv_editor_apply_preset: 'canvas',
   opentv_export_project: 'export',

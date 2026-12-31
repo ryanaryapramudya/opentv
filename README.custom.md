@@ -64,6 +64,11 @@ Fork kustom dari [`nexu-io/opentv`](https://github.com/nexu-io/opentv) yang difo
   - `server/mcp/canvas-validate.ts`: warning non-blocking `last_frame_drift_risk` saat rantai `last_frame` mencapai `≥ 3` hop beruntun.
   - `server/media/editor-qa.ts`: `seamIssues[]` mengukur lompatan terang/warna (`ΔYAVG`, `chromaDelta`) di setiap titik potong antar klip video (membedakan cut dalam scene vs ganti `sceneGroup`).
   - `shared/types.ts`, `server/media/timeline-inputs.ts`, `server/media/ffmpeg.ts`: `sceneGroup` untuk `autoColorMatch` per adegan + `detectFrozenVideoEnds()` (`autoTrimFrozenEnds` di `update_timeline` & `auto_edit`).
+- **Paket B — Consistency Bible, First-Frame Gate, Grain & J-Cut (`B1–B4`):**
+  - **B1** `shared/continuity-bible.ts` + perluasan `ConsistencyLock` (`lightingLock`, `wardrobeLock`, `cameraLock`, `negativeLock`) + tool **`opentv_canvas_set_continuity_lock`**; otomatis diterapkan ke node `image`/`video` baru & `createNextVideoNode`.
+  - **B2** `checkImageConsistency()` + tool **`opentv_check_frame_consistency`** (cek `ΔY`, `chromaDelta`, `satRatio` gambar *First Frame* terhadap *Master Plate* sebelum bayar kredit video).
+  - **B3** `grainStrength` (`0–15`, FFmpeg LGPL `noise=alls=G:allf=t+u`) di `stitchClips`, `EditorTimelineState`, preset, dan `timelinePreflight`.
+  - **B4** `jCutSec` (`0–1.5s`) di `opentv_editor_update_timeline` & `opentv_editor_auto_edit` (menggeser dialog `audio-vo` masuk lebih awal tepat sebelum cut video tanpa menabrak VO sebelumnya).
 
 ### 6. Automasi Penuh & UI Parity (`#1–#9`)
 - **#1 Script-aware `opentv_editor_auto_match`** — transkripsi video 1× via Whisper + *monotonic DP alignment* (`alignExpectedTextsToWindows`) memakai `expectedText`, sehingga 1 bunyi noise/napas tidak menggeser stem berikutnya; fallback aman ke urutan multi-speaker lip/RMS.

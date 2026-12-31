@@ -1899,6 +1899,7 @@ export async function createServer(
           duckOptions: timeline?.duckOptions,
           loudnorm: timeline?.loudnorm,
           autoColorMatch: timeline?.autoColorMatch,
+          grainStrength: timeline?.grainStrength,
           audioCrossfadeSec: timeline?.audioCrossfadeSec,
           lutPath: timeline?.lutPath ? await store.resolveAssetAbsolutePath(projectId, timeline.lutPath) : undefined,
           subtitleLanguage: timeline?.subtitleLanguage,

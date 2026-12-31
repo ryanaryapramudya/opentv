@@ -159,6 +159,8 @@ export interface StitchOptions {
   loudnorm?: boolean;
   /** Automatically match clip brightness/saturation to the first clip using FFmpeg signalstats. */
   autoColorMatch?: boolean;
+  /** Subtle uniform temporal film grain strength (0-15) applied to unify multi-generation clips. */
+  grainStrength?: number;
   /** Smooth sync-safe fade-in/out duration (seconds) across clip audio cuts. */
   audioCrossfadeSec?: number;
   /** Optional absolute path to a .cube or .3dl 3D LUT file for color grading. */
@@ -1291,6 +1293,7 @@ function buildClipVideoFilter(
   frames?: number,
   clipDurationSec?: number,
   lutPath?: string,
+  grainStrength?: number,
 ): string {
   const parts: string[] = [
     // FFmpeg 7.1 can drop the last frame when scale precedes fps.
@@ -1388,6 +1391,10 @@ function buildClipVideoFilter(
   }
   if (lutPath) {
     parts.push(`lut3d=file='${escapeFfmpegFilterPath(lutPath)}'`);
+  }
+  if (grainStrength !== undefined && Number.isFinite(grainStrength) && grainStrength > 0) {
+    const g = Math.max(1, Math.min(15, Math.round(grainStrength)));
+    parts.push(`noise=alls=${g}:allf=t+u`);
   }
   return [...parts, 'format=yuv420p'].join(',');
 }
@@ -1500,7 +1507,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
 
       if (isImage) {
         const segDur = Math.max(0.5, clip.durationSec ?? 3);
-        const imageVf = buildClipVideoFilter(clip, width, height, fps, 1, undefined, segDur, lutPath);
+        const imageVf = buildClipVideoFilter(clip, width, height, fps, 1, undefined, segDur, lutPath, options.grainStrength);
         await encode([
           '-y',
           '-loop',
@@ -1646,7 +1653,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         ? seconds
         : Math.max(0.2, (effectiveSourceProbe.durationSec || 5) / effectiveClipSpeed);
       const wbFilter = colorBalanceByIndex.get(i);
-      const vfRaw = buildClipVideoFilter(clip, width, height, fps, effectiveClipSpeed, frames, effectiveClipDur, lutPath);
+      const vfRaw = buildClipVideoFilter(clip, width, height, fps, effectiveClipSpeed, frames, effectiveClipDur, lutPath, options.grainStrength);
       const vf = wbFilter ? vfRaw.replace(',format=yuv420p', `,${wbFilter},format=yuv420p`) : vfRaw;
       if (!useOriginalAudio) {
         const silentDur = frames ? effectiveTotalSec : Math.max(0.5, (requested ?? (effectiveSourceProbe.durationSec || 5) / effectiveClipSpeed) + freezeEndSec);

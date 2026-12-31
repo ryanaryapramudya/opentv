@@ -183,6 +183,106 @@ function parseRangeMatches(stderr: string, startRe: RegExp, endRe: RegExp): QaIn
   return out;
 }
 
+export interface ImageConsistencyItem {
+  candidatePath: string;
+  status: 'ok' | 'warn' | 'mismatch';
+  deltaY: number;
+  chromaDelta: number;
+  satRatio: number;
+  hints: string[];
+}
+
+export interface ImageConsistencyResult {
+  referencePath: string;
+  referenceStats: { y: number; u: number; v: number; sat: number };
+  items: ImageConsistencyItem[];
+  passed: boolean;
+}
+
+async function probeImageColorStats(
+  ffmpeg: string,
+  absPath: string,
+  signal?: AbortSignal,
+): Promise<{ y: number; u: number; v: number; sat: number } | null> {
+  try {
+    const res = await execFileAsync(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-v', 'error',
+        '-i', absPath,
+        '-frames:v', '1',
+        '-vf', 'scale=160:-2,signalstats,metadata=print:file=-',
+        '-f', 'null',
+        '-',
+      ],
+      { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, signal },
+    );
+    const out = res.stdout ?? '';
+    const y = out.match(/lavfi\.signalstats\.YAVG=([0-9.]+)/)?.[1];
+    const u = out.match(/lavfi\.signalstats\.UAVG=([0-9.]+)/)?.[1];
+    const v = out.match(/lavfi\.signalstats\.VAVG=([0-9.]+)/)?.[1];
+    const sat = out.match(/lavfi\.signalstats\.SATAVG=([0-9.]+)/)?.[1];
+    if (y === undefined || u === undefined || v === undefined || sat === undefined) return null;
+    return { y: Number(y), u: Number(u), v: Number(v), sat: Number(sat) };
+  } catch {
+    // fail-open: unreadable image returns null
+    return null;
+  }
+}
+
+export async function checkImageConsistency(
+  referencePath: string,
+  candidatePaths: ReadonlyArray<string>,
+  options: { signal?: AbortSignal } = {},
+): Promise<ImageConsistencyResult> {
+  options.signal?.throwIfAborted();
+  const { ffmpeg } = await resolveMediaBinaries();
+  if (!ffmpeg) throw new Error('ffmpeg binary not found; set FFMPEG_PATH or install ffmpeg');
+  const absRef = path.resolve(referencePath);
+  const refStats = await probeImageColorStats(ffmpeg, absRef, options.signal);
+  if (!refStats) throw new Error(`Failed to measure reference image color stats: ${absRef}`);
+
+  const items: ImageConsistencyItem[] = [];
+  for (const cand of candidatePaths) {
+    const absCand = path.resolve(cand);
+    const st = await probeImageColorStats(ffmpeg, absCand, options.signal);
+    if (!st) {
+      items.push({
+        candidatePath: absCand,
+        status: 'mismatch',
+        deltaY: 0,
+        chromaDelta: 0,
+        satRatio: 0,
+        hints: ['Could not read candidate image metrics.'],
+      });
+      continue;
+    }
+    const deltaY = Number((st.y - refStats.y).toFixed(1));
+    const chromaDelta = Number(Math.hypot(st.u - refStats.u, st.v - refStats.v).toFixed(1));
+    const satRatio = refStats.sat > 1 ? Number((st.sat / refStats.sat).toFixed(2)) : 1;
+    const hints: string[] = [];
+    if (Math.abs(deltaY) >= 18) hints.push(deltaY > 0 ? `Brighter than master (+${deltaY} Y)` : `Darker than master (${deltaY} Y)`);
+    if (chromaDelta >= 10) hints.push(`Color cast drift (dChroma=${chromaDelta})`);
+    if (satRatio < 0.75 || satRatio > 1.35) hints.push(`Saturation ratio ${satRatio}x vs master`);
+
+    const status: ImageConsistencyItem['status'] =
+      Math.abs(deltaY) >= 32 || chromaDelta >= 18 || satRatio < 0.55 || satRatio > 1.8
+        ? 'mismatch'
+        : hints.length > 0
+          ? 'warn'
+          : 'ok';
+    items.push({ candidatePath: absCand, status, deltaY, chromaDelta, satRatio, hints });
+  }
+
+  return {
+    referencePath: absRef,
+    referenceStats: refStats,
+    items,
+    passed: items.every((it) => it.status !== 'mismatch'),
+  };
+}
+
 export async function runEditorQaCheck(
   filePath: string,
   options: {
