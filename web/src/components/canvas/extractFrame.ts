@@ -71,23 +71,6 @@ export async function extractFrameToCanvas(id: string, action: FrameAction, trig
     if (next) {
       nodes.push(next.node);
       edges.push(next.edge);
-      // Keep Master Anchor image references attached to continuation shots to reduce drift.
-      const nodeMap = new Map(nodes.map(n => [n.id, n]));
-      for (const refEdge of canvas.edges) {
-        if (refEdge.target !== source.id || (refEdge.targetHandle !== 'ref_image' && refEdge.targetHandle)) continue;
-        const refNode = nodeMap.get(refEdge.source);
-        if (!refNode || refNode.type !== 'image' || refNode.id === image.id) continue;
-        if (refNode.data.takeHistory?.[0]?.modelId === 'local:extracted-frame') continue;
-        if (!edges.some(e => e.source === refNode.id && e.target === next.node.id && e.targetHandle === 'ref_image')) {
-          edges.push({
-            id: createGraphId('edge'),
-            source: refNode.id,
-            target: next.node.id,
-            sourceHandle: refEdge.sourceHandle ?? 'out_image',
-            targetHandle: 'ref_image',
-          });
-        }
-      }
     }
     const updated = { ...canvas, nodes, edges, updatedAt: new Date().toISOString() };
     state.pushHistorySnapshot();

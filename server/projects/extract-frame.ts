@@ -209,7 +209,9 @@ export const extractFrameTool = {
             sourceHandle: 'out_image',
             targetHandle: 'first_frame',
           });
-          if (source && args.copyMasterRefs !== false) {
+          // Compatible video providers reject mixing first_frame and ref_image on the same node.
+          // Only copy Master Anchor ref_image edges when explicitly opted in (copyMasterRefs: true).
+          if (source && args.copyMasterRefs === true) {
             const nodeMap = new Map(nodes.map(n => [n.id, n]));
             const incomingRefs = current.edges.filter(
               e => e.target === source.id && (e.targetHandle === 'ref_image' || !e.targetHandle),

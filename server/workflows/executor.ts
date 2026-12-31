@@ -3137,7 +3137,7 @@ export class WorkflowExecutor {
                   pickSharpestTail: pickSharpest,
                   connectToNodeId: tgt.id,
                   connectTargetHandle: 'first_frame',
-                  copyMasterRefs: rules?.copyMasterRefs !== false,
+                  copyMasterRefs: rules?.copyMasterRefs === true,
                 },
                 this.store,
                 () => true,

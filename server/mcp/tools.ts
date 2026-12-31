@@ -5265,16 +5265,20 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
               },
             };
             nodes.push(newNode);
-            for (const masterId of validMasters) {
-              const eId = `edge-${randomUUID()}`;
-              edges.push({
-                id: eId,
-                source: masterId,
-                target: id,
-                sourceHandle: 'out_image',
-                targetHandle: 'ref_image',
-              });
-              createdEdgeIds.push(eId);
+            // Only attach Master Anchor ref_image edges on reference-to-video (new_angle) shots.
+            // Mixing first_frame + ref_image on image-to-video nodes is rejected by compatible video providers.
+            if (!isChain) {
+              for (const masterId of validMasters) {
+                const eId = `edge-${randomUUID()}`;
+                edges.push({
+                  id: eId,
+                  source: masterId,
+                  target: id,
+                  sourceHandle: 'out_image',
+                  targetHandle: 'ref_image',
+                });
+                createdEdgeIds.push(eId);
+              }
             }
             createdNodes.push({
               id,
